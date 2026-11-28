@@ -657,6 +657,597 @@ function transparentKey(rgba: Uint8Array, grey: boolean): number | null {
   return key;
 }
 
+const DB4_TEMPLATES: number[][] = [
+  [0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1],
+  [0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1],
+  [0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 1, 1, 0, 1],
+  [0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1],
+];
+
+function buildOverlappedDb4Form(
+  grid: Uint8Array,
+  freqSorted: [number, number][],
+  w: number,
+  h: number
+): { plte: Uint8Array; raw: Uint8Array; hints: number[] | null; z9Idat: Uint8Array; totalZ9: number } | null {
+  const U = freqSorted.length;
+  if (U < 3 || U > 128 || h < 8) return null;
+
+  const cnt = new Int32Array(U);
+  for (let i = 0; i < U; i++) cnt[i] = freqSorted[i][1];
+
+  // Step 1: Discover high-diversity 4-row vertical binary pairs (bitmap text / UI fonts)
+  const strideU = U;
+  const pairHedges = new Int32Array(U * U);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x + 1 < w; x++) {
+      let a = grid[row + x], b = grid[row + x + 1];
+      if (a !== b) {
+        if (a > b) { const t = a; a = b; b = t; }
+        pairHedges[a * strideU + b]++;
+      }
+    }
+  }
+
+  const pairPatMask = new Uint16Array(U * U);
+  const pairCols = new Int32Array(U * U);
+  for (let y = 0; y + 3 < h; y += 2) {
+    const r0 = y * w, r1 = r0 + w, r2 = r1 + w, r3 = r2 + w;
+    for (let x = 0; x < w; x++) {
+      const p0 = grid[r0 + x], p1 = grid[r1 + x], p2 = grid[r2 + x], p3 = grid[r3 + x];
+      if (p0 === p1 && p1 === p2 && p2 === p3) continue;
+      let a = p0, b = -1, ok = true;
+      if (p1 !== a) b = p1;
+      if (p2 !== a) { if (b === -1) b = p2; else if (p2 !== b) ok = false; }
+      if (ok && p3 !== a) { if (b === -1) b = p3; else if (p3 !== b) ok = false; }
+      if (ok && b !== -1) {
+        if (a > b) { const t = a; a = b; b = t; }
+        const bit = ((p0 === b ? 8 : 0) | (p1 === b ? 4 : 0) | (p2 === b ? 2 : 0) | (p3 === b ? 1 : 0));
+        const idx = a * strideU + b;
+        pairPatMask[idx] |= (1 << bit);
+        pairCols[idx]++;
+      }
+    }
+  }
+
+  const popcount16 = (m: number) => {
+    let c = 0;
+    for (let v = m; v; v &= v - 1) c++;
+    return c;
+  };
+
+  interface CandPair { he: number; cols: number; pats: number; bg: number; fg: number; }
+  const candPairs: CandPair[] = [];
+  for (let a = 0; a < U; a++) {
+    for (let b = a + 1; b < U; b++) {
+      const idx = a * strideU + b;
+      const he = pairHedges[idx];
+      const cols = pairCols[idx];
+      if (he < 400 || cols < 300) continue;
+      const pats = popcount16(pairPatMask[idx] & 0x7ffe);
+      if (pats >= 10) {
+        const bg = cnt[a] >= cnt[b] ? a : b;
+        const fg = bg === a ? b : a;
+        candPairs.push({ he, cols, pats, bg, fg });
+      }
+    }
+  }
+  if (candPairs.length === 0) return null;
+  candPairs.sort((x, y) => y.he - x.he || y.cols - x.cols || x.bg - y.bg || x.fg - y.fg);
+
+  // Group by bg hub
+  const hubEdgeSum = new Int32Array(U);
+  const hubFgs: CandPair[][] = Array.from({ length: U }, () => []);
+  for (const cp of candPairs) {
+    hubEdgeSum[cp.bg] += cp.he;
+    hubFgs[cp.bg].push(cp);
+  }
+  const orderedHubs: number[] = [];
+  for (let c = 0; c < U; c++) if (hubFgs[c].length > 0) orderedHubs.push(c);
+  orderedHubs.sort((a, b) => hubEdgeSum[b] - hubEdgeSum[a] || a - b);
+
+  // Helper: test if two rows in grid are identical
+  const rowsEq = (y1: number, y2: number): boolean => {
+    const o1 = y1 * w, o2 = y2 * w;
+    for (let x = 0; x < w; x++) if (grid[o1 + x] !== grid[o2 + x]) return false;
+    return true;
+  };
+  const rowSamePrev = new Uint8Array(h);
+  for (let y = 1; y < h; y++) rowSamePrev[y] = rowsEq(y, y - 1) ? 1 : 0;
+
+  interface BuildRes {
+    totFast: number;
+    plteCids: number[];
+    raw: Uint8Array;
+    hints: number[] | null;
+    selPairs: [number, number][];
+    trigGroups: [number, number][][];
+    useF1: boolean;
+  }
+
+  const buildConfig = (
+    selPairs: [number, number][],
+    trigGroups: [number, number][][],
+    d16: number[],
+    useF1: boolean,
+    mtf: number,
+    useZ9 = false
+  ): BuildRes | null => {
+    // 1. Priority non-overlapping 4-row strip placement (skipping 2x-scaled pixel art rows)
+    const used = new Uint8Array(h);
+    const strips: number[] = [];
+    const trigMat = new Uint8Array(U * U);
+    for (const grp of trigGroups) {
+      trigMat.fill(0);
+      for (const [b, f] of grp) {
+        trigMat[b * U + f] = 1;
+        trigMat[f * U + b] = 1;
+      }
+      let y = 0;
+      while (y + 3 < h) {
+        if (used[y] || used[y + 1] || used[y + 2] || used[y + 3]) { y++; continue; }
+        const row = y * w;
+        let he = 0;
+        for (let x = 0; x + 1 < w; x++) {
+          const u = grid[row + x], v = grid[row + x + 1];
+          if (u !== v && trigMat[u * U + v]) he++;
+        }
+        if (he >= 4) {
+          if (rowSamePrev[y + 1] && rowSamePrev[y + 3]) { y++; continue; }
+          strips.push(y);
+          used[y] = used[y + 1] = used[y + 2] = used[y + 3] = 1;
+          y += 4;
+        } else {
+          y++;
+        }
+      }
+    }
+    strips.sort((a, b) => a - b);
+    if (strips.length < 4) return null;
+
+    // 2. Group selected pairs by bg & optimize FG order by line transition frequency
+    const bgOrder: number[] = [];
+    const bgMap = new Map<number, number[]>();
+    for (const [b, f] of selPairs) {
+      let arr = bgMap.get(b);
+      if (!arr) { arr = []; bgMap.set(b, arr); bgOrder.push(b); }
+      arr.push(f);
+    }
+
+    const optGroups: [number, number[]][] = [];
+    for (const b of bgOrder) {
+      const flist = bgMap.get(b)!;
+      if (flist.length > 2) {
+        const fset = new Uint8Array(U);
+        for (const f of flist) fset[f] = 1;
+        const trans = new Int32Array(U * U);
+        const firstFg = new Int32Array(U);
+        for (const sy of strips) {
+          let lastF = -1;
+          const r0 = sy * w, r1 = r0 + w, r2 = r1 + w, r3 = r2 + w;
+          for (let x = 0; x < w; x++) {
+            const p0 = grid[r0 + x], p1 = grid[r1 + x], p2 = grid[r2 + x], p3 = grid[r3 + x];
+            let f = -1, ok = true;
+            for (const c of [p0, p1, p2, p3]) {
+              if (c === b) continue;
+              if (fset[c]) { if (f === -1) f = c; else if (f !== c) { ok = false; break; } }
+              else { ok = false; break; }
+            }
+            if (ok && f !== -1) {
+              if (lastF === -1) firstFg[f]++;
+              else if (lastF !== f) { trans[lastF * U + f]++; trans[f * U + lastF]++; }
+              lastF = f;
+            }
+          }
+        }
+        let startF = flist[0], bestFirst = -1;
+        for (const f of flist) if (firstFg[f] > bestFirst) { bestFirst = firstFg[f]; startF = f; }
+        const ord = [startF];
+        const uF = new Uint8Array(U);
+        uF[startF] = 1;
+        while (ord.length < flist.length) {
+          const last = ord[ord.length - 1];
+          let nxt = -1, bestT = -1, bestC = -1;
+          for (const f of flist) {
+            if (uF[f]) continue;
+            const tw = trans[last * U + f];
+            if (tw > bestT || (tw === bestT && cnt[f] > bestC)) { bestT = tw; bestC = cnt[f]; nxt = f; }
+          }
+          uF[nxt] = 1; ord.push(nxt);
+        }
+        optGroups.push([b, ord]);
+      } else {
+        optGroups.push([b, flist.slice()]);
+      }
+    }
+
+    // 3. Build Overlapped-DB4 PLTE + Superstring-packed missing 4-tuples
+    const pos4 = new Int32Array(16);
+    for (let i = 0; i < 16; i++) {
+      const m = (d16[i] << 3) | (d16[(i + 1) & 15] << 2) | (d16[(i + 2) & 15] << 1) | d16[(i + 3) & 15];
+      pos4[m] = i;
+    }
+
+    const plteCids: number[] = [];
+    const bgZero = new Int16Array(U).fill(-1);
+    const pairBase = new Int16Array(U * U).fill(-1);
+    const putC0At0 = !bgMap.has(0);
+    if (putC0At0) plteCids.push(0, 0, 0, 0);
+
+    for (const [b, flist] of optGroups) {
+      bgZero[b] = plteCids.length;
+      for (const fg of flist) {
+        pairBase[b * U + fg] = plteCids.length;
+        for (let j = 0; j < 16; j++) plteCids.push(d16[j] ? fg : b);
+      }
+      plteCids.push(b, b, b);
+    }
+    if (plteCids.length > 256) return null;
+
+    const tupKey = (a: number, b: number, c: number, d: number) =>
+      ((a << 21) | (b << 14) | (c << 7) | d) >>> 0;
+    const tpos = new Map<number, number>();
+    for (let i = 0; i + 3 < plteCids.length; i++) {
+      const k = tupKey(plteCids[i], plteCids[i + 1], plteCids[i + 2], plteCids[i + 3]);
+      if (!tpos.has(k)) tpos.set(k, i);
+    }
+
+    const miss = new Map<number, number>();
+    for (const sy of strips) {
+      const r0 = sy * w, r1 = r0 + w, r2 = r1 + w, r3 = r2 + w;
+      for (let x = 0; x < w; x++) {
+        const k = tupKey(grid[r0 + x], grid[r1 + x], grid[r2 + x], grid[r3 + x]);
+        if (!tpos.has(k)) miss.set(k, (miss.get(k) ?? 0) + 1);
+      }
+    }
+
+    const present = new Uint8Array(U);
+    for (const c of plteCids) present[c] = 1;
+    let missingCount = 0;
+    for (let c = 0; c < U; c++) if (!present[c]) missingCount++;
+    let budget = 256 - plteCids.length - missingCount;
+    if (budget < 0) return null;
+
+    interface HotTup { count: number; k: number; c0: number; c1: number; c2: number; c3: number; }
+    let hot: HotTup[] = [];
+    for (const [k, cc] of miss.entries()) {
+      if (cc >= mtf) {
+        hot.push({
+          count: cc,
+          k,
+          c0: (k >>> 21) & 0x7f,
+          c1: (k >>> 14) & 0x7f,
+          c2: (k >>> 7) & 0x7f,
+          c3: k & 0x7f,
+        });
+      }
+    }
+    hot.sort((a, b) => b.count - a.count || a.k - b.k);
+
+    while (hot.length > 0 && budget > 0) {
+      let bestSc = -1, bestIdx = -1, bestOv = 0;
+      const plen = plteCids.length;
+      const t1 = plen >= 1 ? plteCids[plen - 1] : -1;
+      const t2 = plen >= 2 ? plteCids[plen - 2] : -1;
+      const t3 = plen >= 3 ? plteCids[plen - 3] : -1;
+      for (let ih = 0; ih < hot.length; ih++) {
+        const hItem = hot[ih];
+        if (tpos.has(hItem.k)) continue;
+        let ov = 0;
+        if (plen >= 3 && t3 === hItem.c0 && t2 === hItem.c1 && t1 === hItem.c2) ov = 3;
+        else if (plen >= 2 && t2 === hItem.c0 && t1 === hItem.c1) ov = 2;
+        else if (plen >= 1 && t1 === hItem.c0) ov = 1;
+        const need = 4 - ov;
+        const tail = [hItem.c0, hItem.c1, hItem.c2, hItem.c3];
+        let freeMc = 0;
+        const seenAdd = new Uint8Array(U);
+        for (let j = ov; j < 4; j++) {
+          const cc = tail[j];
+          if (!present[cc] && !seenAdd[cc]) { seenAdd[cc] = 1; freeMc++; }
+        }
+        const netCost = Math.max(0, need - freeMc);
+        if (netCost <= budget) {
+          const sc = hItem.count / Math.max(0.5, netCost + 0.3);
+          if (sc > bestSc) { bestSc = sc; bestIdx = ih; bestOv = ov; }
+        }
+      }
+      if (bestIdx < 0) break;
+      const picked = hot[bestIdx];
+      hot.splice(bestIdx, 1);
+      const arr = [picked.c0, picked.c1, picked.c2, picked.c3];
+      const sc0 = Math.max(0, plteCids.length - 3);
+      for (let j = bestOv; j < 4; j++) {
+        const cc = arr[j];
+        plteCids.push(cc);
+        if (!present[cc]) { present[cc] = 1; missingCount--; }
+        else budget--;
+      }
+      for (let i = sc0; i + 3 < plteCids.length; i++) {
+        const kk = tupKey(plteCids[i], plteCids[i + 1], plteCids[i + 2], plteCids[i + 3]);
+        if (!tpos.has(kk)) tpos.set(kk, i);
+      }
+      hot = hot.filter((x) => !tpos.has(x.k));
+    }
+
+    for (let c = 0; c < U; c++) if (!present[c]) plteCids.push(c);
+    if (plteCids.length > 256) return null;
+
+    tpos.clear();
+    for (let i = 0; i + 3 < plteCids.length; i++) {
+      const k = tupKey(plteCids[i], plteCids[i + 1], plteCids[i + 2], plteCids[i + 3]);
+      if (!tpos.has(k)) tpos.set(k, i);
+    }
+
+    const canon = new Uint8Array(U);
+    for (let c = 0; c < U; c++) {
+      if (bgZero[c] >= 0) canon[c] = bgZero[c];
+      else {
+        const qk = tupKey(c, c, c, c);
+        const qp = tpos.get(qk);
+        if (qp !== undefined) canon[c] = qp;
+        else canon[c] = plteCids.indexOf(c);
+      }
+    }
+    if (putC0At0 && plteCids[0] === 0) canon[0] = 0;
+
+    // 4. Encode pixels + row filters
+    const idx = new Uint8Array(w * h);
+    for (let p = 0; p < w * h; p++) idx[p] = canon[grid[p]];
+    const rft = new Uint8Array(h);
+    const isStrip = new Uint8Array(h);
+
+    const ckKind = new Uint8Array(w); // 0=canon, 1=bg, 2=db4, 3=tup
+    const ckA = new Int16Array(w);    // bg or tupPos
+    const ckB = new Int16Array(w);    // fg (if db4)
+    const nextDb4Bg = new Int16Array(w);
+    const nextDb4Base = new Int16Array(w);
+
+    for (const sy of strips) {
+      isStrip[sy] = isStrip[sy + 1] = isStrip[sy + 2] = isStrip[sy + 3] = 1;
+      rft[sy] = useF1 ? 1 : 0;
+      rft[sy + 1] = 2; rft[sy + 2] = 2; rft[sy + 3] = 2;
+      const r0 = sy * w, r1 = r0 + w, r2 = r1 + w, r3 = r2 + w;
+      for (let x = 0; x < w; x++) {
+        const p0 = grid[r0 + x], p1 = grid[r1 + x], p2 = grid[r2 + x], p3 = grid[r3 + x];
+        if (p0 === p1 && p1 === p2 && p2 === p3 && bgZero[p0] >= 0) {
+          ckKind[x] = 1; ckA[x] = p0;
+        } else {
+          let a = p0, b = -1, ok2 = true;
+          if (p1 !== a) b = p1;
+          if (p2 !== a) { if (b === -1) b = p2; else if (p2 !== b) ok2 = false; }
+          if (ok2 && p3 !== a) { if (b === -1) b = p3; else if (p3 !== b) ok2 = false; }
+          let mBg = -1, mFg = -1;
+          if (ok2 && b !== -1) {
+            if (pairBase[a * U + b] >= 0) { mBg = a; mFg = b; }
+            else if (pairBase[b * U + a] >= 0) { mBg = b; mFg = a; }
+          }
+          if (mBg >= 0) {
+            ckKind[x] = 2; ckA[x] = mBg; ckB[x] = mFg;
+          } else {
+            const tp = tpos.get(tupKey(p0, p1, p2, p3));
+            if (tp !== undefined) { ckKind[x] = 3; ckA[x] = tp; }
+            else ckKind[x] = 0;
+          }
+        }
+      }
+
+      if (useF1) {
+        let nb = -1, nbase = -1;
+        for (let x = w - 1; x >= 0; x--) {
+          if (ckKind[x] === 2) { nb = ckA[x]; nbase = pairBase[nb * U + ckB[x]]; }
+          else if (ckKind[x] !== 1) { nb = -1; nbase = -1; }
+          nextDb4Bg[x] = nb;
+          nextDb4Base[x] = nbase;
+        }
+      }
+
+      let curBg = -1, curBase = 0;
+      for (let x = 0; x < w; x++) {
+        const k = ckKind[x];
+        if (k === 2) {
+          const b = ckA[x], f = ckB[x];
+          curBg = b; curBase = pairBase[b * U + f];
+          const mask = (grid[r0 + x] === f ? 8 : 0) | (grid[r1 + x] === f ? 4 : 0) | (grid[r2 + x] === f ? 2 : 0) | (grid[r3 + x] === f ? 1 : 0);
+          const s = pos4[mask];
+          idx[r0 + x] = curBase + s;
+          idx[r1 + x] = curBase + s + 1;
+          idx[r2 + x] = curBase + s + 2;
+          idx[r3 + x] = curBase + s + 3;
+        } else if (k === 1) {
+          const b = ckA[x];
+          if (!useF1) {
+            curBase = bgZero[b];
+          } else {
+            if (curBg !== b) {
+              curBg = b;
+              curBase = (nextDb4Bg[x] === b && nextDb4Base[x] >= 0) ? nextDb4Base[x] : bgZero[b];
+            }
+            if (x + 1 < w && ckKind[x + 1] === 2 && ckA[x + 1] === b) {
+              curBase = pairBase[b * U + ckB[x + 1]];
+            } else if (x + 1 === w || (ckKind[x + 1] !== 1 && ckKind[x + 1] !== 2)) {
+              curBase = bgZero[b];
+            }
+          }
+          idx[r0 + x] = curBase;
+          idx[r1 + x] = curBase + 1;
+          idx[r2 + x] = curBase + 2;
+          idx[r3 + x] = curBase + 3;
+        } else if (k === 3) {
+          curBg = -1;
+          const tb = ckA[x];
+          idx[r0 + x] = tb;
+          idx[r1 + x] = tb + 1;
+          idx[r2 + x] = tb + 2;
+          idx[r3 + x] = tb + 3;
+        } else {
+          curBg = -1;
+          idx[r0 + x] = canon[grid[r0 + x]];
+          idx[r1 + x] = canon[grid[r1 + x]];
+          idx[r2 + x] = canon[grid[r2 + x]];
+          idx[r3 + x] = canon[grid[r3 + x]];
+        }
+      }
+    }
+
+    // 5. Non-strip bands: blank-quad for short identical gaps, per-band f0 vs f0+f2id for long bands
+    const rowLen = w + 1;
+    const hints: number[] = [];
+    let y = 0;
+    while (y < h) {
+      if (isStrip[y]) { y++; continue; }
+      const y0 = y;
+      while (y < h && !isStrip[y]) y++;
+      const y1 = y;
+      const span = y1 - y0;
+      if (span >= 40) {
+        if (y0 > 0) hints.push(y0 * rowLen);
+        if (y1 < h) hints.push(y1 * rowLen);
+      }
+      const isGap = y0 > 0 && isStrip[y0 - 1] === 1 && y1 < h && isStrip[y1] === 1 && span <= 6;
+      let didBq = false;
+      if (isGap && span >= 2 && span <= 4) {
+        let allSame = true;
+        for (let yy = y0 + 1; yy < y1; yy++) if (!rowsEq(yy, y0)) { allSame = false; break; }
+        if (allSame) {
+          let allQuad = true;
+          const baseRow = y0 * w;
+          for (let x = 0; x < w; x++) {
+            const c = grid[baseRow + x];
+            if (!tpos.has(tupKey(c, c, c, c))) { allQuad = false; break; }
+          }
+          if (allQuad) {
+            rft[y0] = 0;
+            for (let r = 0; r < span; r++) {
+              const dst = (y0 + r) * w;
+              for (let x = 0; x < w; x++) {
+                const c = grid[baseRow + x];
+                idx[dst + x] = tpos.get(tupKey(c, c, c, c))! + r;
+              }
+              if (r > 0) rft[y0 + r] = 2;
+            }
+            didBq = true;
+          }
+        }
+      }
+      if (!didBq) {
+        const b0 = new Uint8Array(span * rowLen);
+        const b2 = new Uint8Array(span * rowLen);
+        for (let r = 0; r < span; r++) {
+          const yy = y0 + r;
+          const src = yy * w;
+          b0[r * rowLen] = 0;
+          b0.set(idx.subarray(src, src + w), r * rowLen + 1);
+          let eqPrev = r > 0;
+          if (eqPrev) {
+            const psrc = (yy - 1) * w;
+            for (let x = 0; x < w; x++) if (idx[src + x] !== idx[psrc + x]) { eqPrev = false; break; }
+          }
+          if (eqPrev) {
+            b2[r * rowLen] = 2; // zeros already
+          } else {
+            b2[r * rowLen] = 0;
+            b2.set(idx.subarray(src, src + w), r * rowLen + 1);
+          }
+        }
+        const useF2 = deflateRawSync(b2, { level: 6, memLevel: 6 }).length < deflateRawSync(b0, { level: 6, memLevel: 6 }).length;
+        for (let r = 0; r < span; r++) {
+          const yy = y0 + r;
+          let eqPrev = useF2 && r > 0;
+          if (eqPrev) {
+            const src = yy * w, psrc = (yy - 1) * w;
+            for (let x = 0; x < w; x++) if (idx[src + x] !== idx[psrc + x]) { eqPrev = false; break; }
+          }
+          rft[yy] = eqPrev ? 2 : 0;
+        }
+      }
+    }
+
+    // Belt-and-suspenders pixel exactness check (< 1ms)
+    for (let p = 0; p < w * h; p++) {
+      if (plteCids[idx[p]] !== grid[p]) return null;
+    }
+
+    const raw = new Uint8Array(h * rowLen);
+    for (let yy = 0; yy < h; yy++) {
+      filterRowBuf(rft[yy], idx, yy * w, yy > 0 ? idx : null, (yy - 1) * w, w, 1, raw, yy * rowLen);
+    }
+    const zBuf = useZ9
+      ? deflateSync(raw, { level: 9, memLevel: 8 })
+      : deflateSync(raw, { level: 6, memLevel: 6 });
+    const totFast = zBuf.length + 12 + plteCids.length * 3;
+    return {
+      totFast,
+      plteCids,
+      raw,
+      hints: hints.length > 0 && hints.length <= 8 ? hints : null,
+      selPairs,
+      trigGroups,
+      useF1,
+    };
+  };
+
+  // Build adaptive candidate pair sets: primary hub M sweep + secondary high-diversity pairs!
+  const h0 = orderedHubs[0];
+  const h0All: [number, number][] = hubFgs[h0].slice(0, 10).map((cp) => [h0, cp.fg]);
+  const candConfigs: { sel: [number, number][]; trigs: [number, number][][] }[] = [];
+  if (h0All.length > 6) candConfigs.push({ sel: h0All.slice(0, 6), trigs: [h0All.slice(0, 6)] });
+  candConfigs.push({ sel: h0All, trigs: [h0All] });
+
+  let curSel = h0All.slice();
+  let curTrigs: [number, number][][] = [h0All.slice()];
+  for (const cp of candPairs) {
+    if (cp.bg === h0) continue;
+    if (curSel.length >= 10 || curTrigs.length >= 4) break;
+    curSel = [...curSel, [cp.bg, cp.fg]];
+    curTrigs = [...curTrigs, [[cp.bg, cp.fg]]];
+    candConfigs.push({ sel: curSel, trigs: curTrigs });
+  }
+
+  // Screen candidate configs with L6, keep top 2 by L6 and re-score them with exact L9!
+  const screened: BuildRes[] = [];
+  for (const cc of candConfigs) {
+    for (const useF1 of [false, true]) {
+      const res = buildConfig(cc.sel, cc.trigs, DB4_TEMPLATES[0], useF1, 25, false);
+      if (res) screened.push(res);
+    }
+  }
+  if (screened.length === 0) return null;
+  screened.sort((a, b) => a.totFast - b.totFast);
+
+  // Refine top 2 screened configs across top DB4 templates & mtf=[20, 25, 35] using exact L9!
+  let bestZ9 = Infinity;
+  let bestRes: BuildRes | null = null;
+  let bestIdat: Uint8Array | null = null;
+  const topN = Math.min(2, screened.length);
+  for (let i = 0; i < topN; i++) {
+    const sc = screened[i];
+    for (const d16 of DB4_TEMPLATES.slice(0, i === 0 ? 3 : 1)) {
+      for (const mtf of i === 0 ? [20, 25, 35] : [25]) {
+        const r = buildConfig(sc.selPairs, sc.trigGroups, d16, sc.useF1, mtf, true);
+        if (!r) continue;
+        const z9 = deflateSync(r.raw, { level: 9, memLevel: 8 });
+        const tot = z9.length + 12 + r.plteCids.length * 3;
+        if (tot < bestZ9) {
+          bestZ9 = tot;
+          bestRes = r;
+          bestIdat = new Uint8Array(z9.buffer, z9.byteOffset, z9.byteLength);
+        }
+      }
+    }
+  }
+  if (!bestRes || !bestIdat) return null;
+
+  const plte = new Uint8Array(bestRes.plteCids.length * 3);
+  for (let i = 0; i < bestRes.plteCids.length; i++) {
+    const rgbaKey = freqSorted[bestRes.plteCids[i]][0];
+    plte[i * 3] = (rgbaKey >>> 24) & 0xff;
+    plte[i * 3 + 1] = (rgbaKey >>> 16) & 0xff;
+    plte[i * 3 + 2] = (rgbaKey >>> 8) & 0xff;
+  }
+  return { plte, raw: bestRes.raw, hints: bestRes.hints, z9Idat: bestIdat, totalZ9: bestZ9 };
+}
+
 function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
   let opaque = true, grey = true;
   const freqMap = new Map<number, number>();
@@ -686,6 +1277,7 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     rawGrey?: Uint8Array;
   }
   const forms: Form[] = [];
+  let db4Candidate: ReturnType<typeof buildOverlappedDb4Form> = null;
 
   if (!tooManyColors && !(grey && opaque)) {
     const entries = Array.from(freqMap.entries());
@@ -724,6 +1316,9 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     const freqSamples = buildPalForm(freqSorted);
 
     if (opaque) {
+      if (freqSorted.length >= 3 && freqSorted.length <= 128) {
+        db4Candidate = buildOverlappedDb4Form(freqSamples, freqSorted, w, h);
+      }
       const lumaSorted = entries.slice().sort((a, b) => {
         const la = ((a[0] >>> 24) & 0xff) * 299 + ((a[0] >>> 16) & 0xff) * 587 + ((a[0] >>> 8) & 0xff) * 114;
         const lb = ((b[0] >>> 24) & 0xff) * 299 + ((b[0] >>> 16) & 0xff) * 587 + ((b[0] >>> 8) & 0xff) * 114;
@@ -830,6 +1425,31 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     formMetas.push({ form, all5, pairsBuf, bestFast, bestT, bestRaw });
   }
   formMetas.sort((a, b) => a.bestFast - b.bestFast);
+
+  // Fast-path: if 4x Vertical Overlapped-DB4 + Superstring beats standard PLTE by >100B at L9, go straight to deep Zopfli!
+  if (db4Candidate) {
+    const stdZ9 = deflateSync(formMetas[0].bestRaw, { level: 9, memLevel: 8 }).length + formMetas[0].form.chunkBytes;
+    if (db4Candidate.totalZ9 + 100 < stdZ9) {
+      let bestDb4Idat = db4Candidate.z9Idat;
+      const rowLenDb4 = w + 1;
+      const deepDb4 = zopfliDeflateWithModels(db4Candidate.raw, {
+        basin0Iters: 15,
+        basin1Iters: 4,
+        maxBlocks: 48,
+        rowLen: rowLenDb4,
+        bpp: 1,
+        btDepth: 64,
+        hc3Chain: 6,
+        phraseSteps: 40,
+        hintOffsets: db4Candidate.hints,
+        allAltDC: true,
+        doPolish: true,
+        preferLiteralBasin: false,
+      });
+      if (deepDb4.bytes.length < bestDb4Idat.length) bestDb4Idat = deepDb4.bytes;
+      return buildPng(w, h, 3, bestDb4Idat, db4Candidate.plte, null);
+    }
+  }
 
   // Phase 2: Adaptive Viterbi (1-Row + 6-State) + Centered L6 Post-Polish (winR=2) + f0-Row Revert!
   const isGreyMulti = grey && opaque && formMetas.length > 1;
