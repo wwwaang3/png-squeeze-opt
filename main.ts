@@ -288,13 +288,325 @@ function viterbiFilter6(
   return { raw, hints, rowState };
 }
 
+function viterbi1Row(
+  all5: Uint8Array[],
+  h: number,
+  rowLen: number,
+  strat: number,
+  switchPen = 12
+): { raw: Uint8Array; hints: number[]; rowState: Uint8Array } {
+  const ctxRows = Math.min(16, Math.floor(32768 / rowLen));
+  const dp = Array.from({ length: h }, () => new Float64Array(5).fill(1e18));
+  const par = Array.from({ length: h }, () => new Int32Array(5).fill(-1));
+  for (let y = 0; y < h; y++) {
+    const s = y * rowLen;
+    const e = s + rowLen;
+    if (y === 0) {
+      for (let t = 0; t < 5; t++) {
+        dp[0][t] = deflateRawSync(all5[t].subarray(s, e), { level: 6, memLevel: 6, strategy: strat }).length;
+      }
+    } else {
+      const ds = Math.max(0, s - ctxRows * rowLen);
+      for (let t = 0; t < 5; t++) {
+        const sl = all5[t].subarray(s, e);
+        const sameC = deflateRawSync(sl, { level: 6, memLevel: 6, strategy: strat, dictionary: all5[t].subarray(ds, s) }).length;
+        const freshC = deflateRawSync(sl, { level: 6, memLevel: 6, strategy: strat }).length + switchPen;
+        for (let pt = 0; pt < 5; pt++) {
+          const c = dp[y - 1][pt] + (pt === t ? sameC : freshC);
+          if (c < dp[y][t]) { dp[y][t] = c; par[y][t] = pt; }
+        }
+      }
+    }
+  }
+  const rowState = new Uint8Array(h);
+  let best = 0;
+  for (let t = 1; t < 5; t++) if (dp[h - 1][t] < dp[h - 1][best]) best = t;
+  for (let y = h - 1; y >= 0; y--) { rowState[y] = best; best = par[y][best]; }
+  const raw = new Uint8Array(h * rowLen);
+  const hints: number[] = [];
+  for (let y = 0; y < h; y++) {
+    raw.set(all5[rowState[y]].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+    if (y > 0 && rowState[y] !== rowState[y - 1]) hints.push(y * rowLen);
+  }
+  return { raw, hints, rowState };
+}
+
+function buildCompactGreyShadowForms(
+  g: Uint8Array,
+  w: number,
+  h: number
+): { samples: Uint8Array; plte: Uint8Array; canonIdx: Uint8Array; rawGrey: Uint8Array }[] {
+  const N = w * h;
+  const cnt = new Uint32Array(256);
+  const flatCnt = new Uint32Array(256);
+  const W = new Int32Array(256 * 256);
+  const smE = new Int32Array(256);
+  const bigE = new Int32Array(256);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const u = g[row + x];
+      cnt[u]++;
+      if (x + 1 < w) {
+        const v = g[row + x + 1];
+        if (u === v) flatCnt[u]++;
+        else {
+          const d = u > v ? u - v : v - u;
+          if (d >= 12) { W[u * 256 + v]++; W[v * 256 + u]++; bigE[u]++; bigE[v]++; }
+          else if (d <= 3) { smE[u]++; smE[v]++; }
+        }
+      }
+      if (y + 1 < h) {
+        const v = g[row + w + x];
+        if (u === v) flatCnt[u]++;
+        else {
+          const d = u > v ? u - v : v - u;
+          if (d >= 12) { W[u * 256 + v]++; W[v * 256 + u]++; bigE[u]++; bigE[v]++; }
+          else if (d <= 3) { smE[u]++; smE[v]++; }
+        }
+      }
+    }
+  }
+  let uniq = 0;
+  for (let v = 0; v < 256; v++) if (cnt[v]) uniq++;
+  if (256 - uniq < 5) return [];
+
+  const candHubs: { v: number; score: number }[] = [];
+  for (let v = 0; v < 256; v++) {
+    if (cnt[v] >= 25000 && flatCnt[v] >= 35000 && bigE[v] >= 3000 && flatCnt[v] > smE[v] * 6) {
+      candHubs.push({ v, score: bigE[v] * Math.sqrt(flatCnt[v]) });
+    }
+  }
+  candHubs.sort((a, b) => b.score - a.score);
+  if (candHubs.length === 0) return [];
+
+  const claimedFg = new Set<number>();
+  const hubPlans: { hub: number; strip: number[] }[] = [];
+  for (const ch of candHubs.slice(0, 4)) {
+    const hub = ch.v;
+    if (claimedFg.has(hub)) continue;
+    const ramps: { fg: number; seq: number[]; sc: number; rankSc: number }[] = [];
+    for (let fg = 0; fg < 256; fg++) {
+      if (fg === hub || cnt[fg] < 500 || Math.abs(fg - hub) < 28 || cnt[fg] > cnt[hub] * 0.8) continue;
+      const tgt2 = (hub + fg) / 2;
+      let v2 = -1, best2 = 0;
+      for (let dv = -1; dv <= 1; dv++) {
+        const c = Math.round(tgt2) + dv;
+        if (c >= 0 && c < 256 && cnt[c] >= 20 && c !== hub && c !== fg) {
+          const mn = Math.min(W[hub * 256 + c], W[fg * 256 + c]);
+          const sc2 = mn * 8 + W[hub * 256 + c] + W[fg * 256 + c];
+          if (mn >= 150 && sc2 > best2) { best2 = sc2; v2 = c; }
+        }
+      }
+      if (v2 < 0) continue;
+      const eHF = W[hub * 256 + fg], eH2 = W[hub * 256 + v2], e2F = W[v2 * 256 + fg];
+      if (eHF < 300) continue;
+      const pickMid = (a: number, b: number) => {
+        const tgt = (a + b) / 2;
+        let bv = -1, bs = 0;
+        for (let dv = -1; dv <= 1; dv++) {
+          const c = Math.round(tgt) + dv;
+          if (c >= 0 && c < 256 && cnt[c] >= 10 && c !== a && c !== b && c !== hub && c !== fg && c !== v2) {
+            const s = Math.min(W[a * 256 + c], W[b * 256 + c]) * 4 + W[a * 256 + c] + W[b * 256 + c];
+            if (s > bs) { bs = s; bv = c; }
+          }
+        }
+        return { v: bv >= 0 ? bv : Math.round(tgt), s: bs };
+      };
+      const m1 = pickMid(hub, v2), m3 = pickMid(v2, fg);
+      const seq = [m1.v, v2, m3.v, fg];
+      const sc = eHF + eH2 + e2F + (m1.s > 0 ? W[hub * 256 + m1.v] + W[m1.v * 256 + v2] : 0) + (m3.s > 0 ? W[v2 * 256 + m3.v] + W[m3.v * 256 + fg] : 0);
+      const bonus = (m1.s >= 80 ? 1.25 : 0.75) * (m3.s >= 80 ? 1.25 : 0.75);
+      ramps.push({ fg, seq, sc, rankSc: sc * bonus });
+    }
+    ramps.sort((a, b) => b.rankSc - a.rankSc);
+    if (ramps.length === 0) continue;
+
+    const r0 = ramps[0];
+    const inS = new Set<number>([hub, ...r0.seq]);
+    let r1: typeof r0 | null = null;
+    for (let i = 1; i < ramps.length; i++) {
+      const r = ramps[i];
+      if (r.sc < 2000 || r.seq.some((v) => inS.has(v))) continue;
+      r1 = r;
+      for (const v of r.seq) inS.add(v);
+      break;
+    }
+    let right: number[], left: number[] = [];
+    if (r1) {
+      if (Math.abs(r0.fg - hub) >= Math.abs(r1.fg - hub)) {
+        right = r0.seq.slice();
+        left = r1.seq.slice().reverse();
+      } else {
+        right = r1.seq.slice();
+        left = r0.seq.slice().reverse();
+      }
+    } else {
+      right = r0.seq.slice();
+      const nbrs: [number, number][] = [];
+      for (let v = 0; v < 256; v++) {
+        if (inS.has(v) || !cnt[v] || W[hub * 256 + v] < 1500 || smE[v] > bigE[v] * 12) continue;
+        nbrs.push([v, W[hub * 256 + v]]);
+      }
+      nbrs.sort((a, b) => b[1] - a[1]);
+      for (const [v] of nbrs.slice(0, 2)) { left.unshift(v); inS.add(v); }
+    }
+    for (const v of r0.seq) claimedFg.add(v);
+    if (r1) for (const v of r1.seq) claimedFg.add(v);
+    hubPlans.push({ hub, strip: [...left, hub, ...right] });
+  }
+  if (hubPlans.length === 0) return [];
+
+  let smLo = 256, smHi = -1;
+  for (let v = 0; v < 256; v++) if (smE[v] > 300) { if (v < smLo) smLo = v; if (v > smHi) smHi = v; }
+  const nonSmOutside: number[] = [];
+  for (let v = 0; v < 256; v++) if (cnt[v] && (v < smLo || v > smHi)) nonSmOutside.push(v);
+  const smSpan = smHi >= smLo ? (smHi - smLo + 1) : 0;
+
+  const placed: { hub: number; strip: number[]; start: number; map: Map<number, number> }[] = [];
+  const palGray = new Uint8Array(256);
+  const canonIdx = new Uint8Array(256);
+  const occ = new Uint8Array(256);
+  let cursor = 0;
+  let remForHubs = 256 - smSpan - nonSmOutside.length;
+
+  for (const hp of hubPlans) {
+    if (hp.strip.length <= remForHubs) {
+      const map = new Map<number, number>();
+      for (let k = 0; k < hp.strip.length; k++) {
+        palGray[cursor + k] = hp.strip[k];
+        occ[cursor + k] = 2;
+        map.set(hp.strip[k], cursor + k);
+      }
+      placed.push({ ...hp, start: cursor, map });
+      cursor += hp.strip.length;
+      remForHubs -= hp.strip.length;
+    }
+  }
+  if (placed.length === 0) return [];
+
+  if (smSpan > 0) {
+    for (let v = smLo; v <= smHi; v++) {
+      palGray[cursor] = v;
+      canonIdx[v] = cursor;
+      if (cnt[v]) occ[cursor] = 1;
+      cursor++;
+    }
+  }
+  for (const v of nonSmOutside) {
+    palGray[cursor] = v;
+    canonIdx[v] = cursor;
+    occ[cursor] = 1;
+    cursor++;
+  }
+  const palLen = cursor;
+  const plte = new Uint8Array(palLen * 3);
+  for (let i = 0; i < palLen; i++) plte[i * 3] = plte[i * 3 + 1] = plte[i * 3 + 2] = palGray[i];
+
+  const hubSet = new Uint8Array(256);
+  const allStripSet = new Uint8Array(256);
+  const memberHubs: number[][] = Array.from({ length: 256 }, () => []);
+  placed.forEach((hp, hi) => {
+    hubSet[hp.hub] = hi + 1;
+    for (const v of hp.strip) { allStripSet[v] = 1; memberHubs[v].push(hi); }
+  });
+  const exclHub = new Int8Array(256).fill(-1);
+  for (let v = 0; v < 256; v++) {
+    if (hubSet[v]) exclHub[v] = hubSet[v] - 1;
+    else if (memberHubs[v].length === 1) exclHub[v] = memberHubs[v][0];
+  }
+
+  const outForms: { samples: Uint8Array; plte: Uint8Array; canonIdx: Uint8Array; rawGrey: Uint8Array }[] = [];
+  // Candidate 1: Smooth-Protected Neighborhood Vote (shines on multi-hub UI tables like i008!)
+  {
+    const out = new Uint8Array(N);
+    const votes = new Int32Array(placed.length);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const p = row + x, u = g[p];
+        if (!allStripSet[u]) { out[p] = canonIdx[u]; continue; }
+        let sm = false;
+        if (x > 0 && g[p - 1] !== u && Math.abs(u - g[p - 1]) <= 2 && !allStripSet[g[p - 1]]) sm = true;
+        else if (x + 1 < w && g[p + 1] !== u && Math.abs(u - g[p + 1]) <= 2 && !allStripSet[g[p + 1]]) sm = true;
+        else if (y > 0 && g[p - w] !== u && Math.abs(u - g[p - w]) <= 2 && !allStripSet[g[p - w]]) sm = true;
+        else if (y + 1 < h && g[p + w] !== u && Math.abs(u - g[p + w]) <= 2 && !allStripSet[g[p + w]]) sm = true;
+        if (sm) { out[p] = canonIdx[u]; continue; }
+        if (hubSet[u]) { out[p] = placed[hubSet[u] - 1].map.get(u)!; continue; }
+        const mh = memberHubs[u];
+        if (mh.length === 1) { out[p] = placed[mh[0]].map.get(u)!; continue; }
+        votes.fill(0);
+        for (let dy = -3; dy <= 3; dy++) {
+          const ny = y + dy; if (ny < 0 || ny >= h) continue;
+          const nr = ny * w;
+          for (let dx = -3; dx <= 3; dx++) {
+            const nx = x + dx; if (nx < 0 || nx >= w) continue;
+            const eh = exclHub[g[nr + nx]];
+            if (eh >= 0) votes[eh] += (Math.abs(dx) <= 1 && Math.abs(dy) <= 1) ? 4 : 1;
+          }
+        }
+        let bestH = mh[0], bestV = -1;
+        for (const hi of mh) if (votes[hi] > bestV) { bestV = votes[hi]; bestH = hi; }
+        out[p] = bestV > 0 ? placed[bestH].map.get(u)! : canonIdx[u];
+      }
+    }
+    outForms.push({ samples: out, plte, canonIdx, rawGrey: g });
+  }
+  // Candidate 2: Exact Column-Viterbi DP (shines on mixed photo+text grey screenshots like i004!)
+  {
+    const cands: number[][] = Array.from({ length: 256 }, () => []);
+    for (let v = 0; v < 256; v++) if (cnt[v]) cands[v].push(canonIdx[v]);
+    for (let sl = 0; sl < palLen; sl++) if (occ[sl] === 2) {
+      const gv = palGray[sl];
+      if (!cands[gv].includes(sl)) cands[gv].push(sl);
+    }
+    const diffCost = new Float64Array(256);
+    for (let d = 1; d < 256; d++) {
+      const ad = d <= 128 ? d : 256 - d;
+      diffCost[d] = ad <= 4 ? (1.5 + ad * 0.7) : (ad <= 8 ? 5.5 + (ad - 4) * 0.9 : 11.5);
+    }
+    const out = new Uint8Array(N);
+    const maxK = 6;
+    const dp = new Float64Array(h * maxK);
+    const par = new Uint8Array(h * maxK);
+    for (let x = 0; x < w; x++) {
+      const c0 = cands[g[x]];
+      for (let k = 0; k < c0.length; k++) dp[k] = k === 0 ? 0 : 0.05;
+      for (let y = 1; y < h; y++) {
+        const cu = cands[g[y * w + x]], cp = cands[g[(y - 1) * w + x]];
+        const ro = y * maxK, po = (y - 1) * maxK;
+        for (let k = 0; k < cu.length; k++) {
+          const iu = cu[k];
+          let best = 1e18, bp = 0;
+          for (let pk = 0; pk < cp.length; pk++) {
+            const c = dp[po + pk] + diffCost[(iu - cp[pk]) & 255];
+            if (c < best) { best = c; bp = pk; }
+          }
+          dp[ro + k] = best + (k === 0 ? 0 : 0.01);
+          par[ro + k] = bp;
+        }
+      }
+      const cL = cands[g[(h - 1) * w + x]];
+      let bk = 0;
+      for (let k = 1; k < cL.length; k++) if (dp[(h - 1) * maxK + k] < dp[(h - 1) * maxK + bk]) bk = k;
+      for (let y = h - 1; y >= 0; y--) {
+        out[y * w + x] = cands[g[y * w + x]][bk];
+        bk = par[y * maxK + bk];
+      }
+    }
+    outForms.push({ samples: out, plte, canonIdx, rawGrey: g });
+  }
+  return outForms;
+}
+
 function centeredPostPolish(
   all5: Uint8Array[],
   initRaw: Uint8Array,
   h: number,
   rowLen: number,
   strat: number,
-  winR = 2
+  winR = 2,
+  skipF3 = false
 ): Uint8Array {
   const out = initRaw.slice();
   const winBuf = new Uint8Array((2 * winR + 1) * rowLen);
@@ -314,7 +626,7 @@ function centeredPostPolish(
     let bestCost = deflateRawSync(wSlice, opts).length;
     let winT = curT;
     for (let t = 0; t < 5; t++) {
-      if (t === curT) continue;
+      if (t === curT || (skipF3 && t === 3)) continue;
       wSlice.set(all5[t].subarray(y * rowLen, (y + 1) * rowLen), (y - yLo) * rowLen);
       const c = deflateRawSync(wSlice, opts).length;
       if (c < bestCost) { bestCost = c; winT = t; }
@@ -370,10 +682,12 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     plte: Uint8Array | null;
     trns: Uint8Array | null;
     chunkBytes: number;
+    canonIdx?: Uint8Array;
+    rawGrey?: Uint8Array;
   }
   const forms: Form[] = [];
 
-  if (!tooManyColors) {
+  if (!tooManyColors && !(grey && opaque)) {
     const entries = Array.from(freqMap.entries());
     const buildPalForm = (sorted: [number, number][]) => {
       const map = new Map<number, number>();
@@ -468,6 +782,21 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
         for (let i = 0, p = 0; i < rgba.length; i += 4, p++) s[p] = rgba[i];
         const trns = tKey !== null ? Uint8Array.of(0, tKey) : null;
         forms.push({ colorType: 0, bpp: 1, samples: s, plte: null, trns, chunkBytes: trns ? 14 : 0 });
+        if (opaque) {
+          const shadowForms = buildCompactGreyShadowForms(s, w, h);
+          for (const sf of shadowForms) {
+            forms.push({
+              colorType: 3,
+              bpp: 1,
+              samples: sf.samples,
+              plte: sf.plte,
+              trns: null,
+              chunkBytes: 12 + sf.plte.length,
+              canonIdx: sf.canonIdx,
+              rawGrey: sf.rawGrey,
+            });
+          }
+        }
       } else {
         const s = new Uint8Array(w * h * 2);
         for (let i = 0, p = 0; i < rgba.length; i += 4, p += 2) { s[p] = rgba[i]; s[p + 1] = rgba[i + 3]; }
@@ -483,7 +812,7 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     }
   }
 
-  // Phase 1: Fast L6 screen across all candidate forms
+  // Phase 1: Fast L6 screen across all candidate forms (memLevel: 6 -> faster!)
   interface FormMeta { form: Form; all5: Uint8Array[]; pairsBuf: Uint8Array; bestFast: number; bestT: number; bestRaw: Uint8Array; }
   const formMetas: FormMeta[] = [];
   for (const form of forms) {
@@ -492,29 +821,96 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     let bestFast = Infinity, bestT = 0;
     let bestRaw = all5[0];
     for (let t = 0; t < 5; t++) {
-      const sz = deflateSync(all5[t], { level: 6, memLevel: 8 }).length + form.chunkBytes;
+      const sz = deflateSync(all5[t], { level: 6, memLevel: 6 }).length + form.chunkBytes;
       if (sz < bestFast) { bestFast = sz; bestT = t; bestRaw = all5[t]; }
     }
     const pairsBuf = buildAdaptiveFromAll5(all5, h, rowLen, form.bpp, 'pairs');
-    const szP = deflateSync(pairsBuf, { level: 6, memLevel: 8 }).length + form.chunkBytes;
+    const szP = deflateSync(pairsBuf, { level: 6, memLevel: 6 }).length + form.chunkBytes;
     if (szP < bestFast) { bestFast = szP; bestRaw = pairsBuf; }
-    const minsumBuf = buildAdaptiveFromAll5(all5, h, rowLen, form.bpp, 'minsum');
-    const szM = deflateSync(minsumBuf, { level: 6, memLevel: 8 }).length + form.chunkBytes;
-    if (szM < bestFast) { bestFast = szM; bestRaw = minsumBuf; }
     formMetas.push({ form, all5, pairsBuf, bestFast, bestT, bestRaw });
   }
   formMetas.sort((a, b) => a.bestFast - b.bestFast);
 
-  // Phase 2: Window-matched 6-State L6 Viterbi + Transition Polish + All-5 Centered Post-Polish (winR=1 -> fast & sharp!)
-  const tryCount = 1;
+  // Phase 2: Adaptive Viterbi (1-Row + 6-State) + Centered L6 Post-Polish (winR=2) + f0-Row Revert!
+  const isGreyMulti = grey && opaque && formMetas.length > 1;
+  const tryCount = isGreyMulti ? Math.min(3, formMetas.length) : 1;
   let winMeta = formMetas[0];
   let r1Raw = winMeta.bestRaw;
   let r1Hints: number[] | null = null;
   let r1BestZ9 = Infinity;
   let r1Z9Idat: Uint8Array | null = null;
+  let winVStrat = zc.Z_DEFAULT_STRATEGY;
 
-  for (let fi = 0; fi < tryCount; fi++) {
-    const fm = formMetas[fi];
+  const evalZ9 = (raw: Uint8Array) => {
+    const z1 = deflateSync(raw, { level: 9, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY });
+    const z2 = deflateSync(raw, { level: 9, memLevel: 8, strategy: zc.Z_FILTERED });
+    return z1.length <= z2.length ? { buf: z1, strat: zc.Z_DEFAULT_STRATEGY } : { buf: z2, strat: zc.Z_FILTERED };
+  };
+
+  if (isGreyMulti) {
+    // Fast 1-Row 5-State L6 Viterbi across all grey candidates (ct=0 + Shadow-PLTE voteSmooth + Shadow-PLTE 2ddp)
+    // and pick the true z9 winner BEFORE running winR=2 post-polish!
+    for (let fi = 0; fi < tryCount; fi++) {
+      const fm = formMetas[fi];
+      const { form, all5 } = fm;
+      const rowLen = w * form.bpp + 1;
+      const zDef = deflateSync(fm.bestRaw, { level: 6, memLevel: 6, strategy: zc.Z_DEFAULT_STRATEGY }).length;
+      const zFil = deflateSync(fm.bestRaw, { level: 6, memLevel: 6, strategy: zc.Z_FILTERED }).length;
+      const vStrat = zFil < zDef ? zc.Z_FILTERED : zc.Z_DEFAULT_STRATEGY;
+
+      const v1 = viterbi1Row(all5, h, rowLen, vStrat, 12);
+      const ev = evalZ9(v1.raw);
+      const tot = ev.buf.length + form.chunkBytes;
+      if (tot < r1BestZ9) {
+        r1BestZ9 = tot;
+        winMeta = fm;
+        r1Raw = v1.raw;
+        r1Hints = v1.hints;
+        winVStrat = vStrat;
+        r1Z9Idat = new Uint8Array(ev.buf.buffer, ev.buf.byteOffset, ev.buf.byteLength);
+      }
+    }
+    // Centered L6 Post-Polish (winR=2, skip unused f3!) + f0-Row Revert on winning grey form!
+    const { form, all5 } = winMeta;
+    const rowLen = w * form.bpp + 1;
+    let hasF3 = false;
+    for (let y = 0; y < h; y++) if (r1Raw[y * rowLen] === 3) { hasF3 = true; break; }
+    let pol = centeredPostPolish(all5, r1Raw, h, rowLen, winVStrat, 2, !hasF3);
+    if (form.canonIdx && form.rawGrey) {
+      const rev = pol.slice();
+      const ci = form.canonIdx, rg = form.rawGrey;
+      for (let y = 0; y < h; y++) {
+        const ft = rev[y * rowLen];
+        const nft = y + 1 < h ? rev[(y + 1) * rowLen] : 0;
+        if (ft === 0 && (nft === 0 || nft === 1)) {
+          const ro = y * rowLen + 1, go = y * w;
+          for (let x = 0; x < w; x++) rev[ro + x] = ci[rg[go + x]];
+        }
+      }
+      const evPol = evalZ9(pol);
+      const evRev = evalZ9(rev);
+      if (evRev.buf.length < evPol.buf.length) {
+        pol = rev;
+        if (evRev.buf.length + form.chunkBytes <= r1BestZ9) {
+          r1Raw = pol;
+          r1BestZ9 = evRev.buf.length + form.chunkBytes;
+          r1Z9Idat = new Uint8Array(evRev.buf.buffer, evRev.buf.byteOffset, evRev.buf.byteLength);
+        }
+      } else if (evPol.buf.length + form.chunkBytes <= r1BestZ9) {
+        r1Raw = pol;
+        r1BestZ9 = evPol.buf.length + form.chunkBytes;
+        r1Z9Idat = new Uint8Array(evPol.buf.buffer, evPol.buf.byteOffset, evPol.buf.byteLength);
+      }
+    } else {
+      const evPol = evalZ9(pol);
+      if (evPol.buf.length + form.chunkBytes <= r1BestZ9) {
+        r1Raw = pol;
+        r1BestZ9 = evPol.buf.length + form.chunkBytes;
+        r1Z9Idat = new Uint8Array(evPol.buf.buffer, evPol.buf.byteOffset, evPol.buf.byteLength);
+      }
+    }
+  } else {
+    const fm = formMetas[0];
     const { form, all5, pairsBuf } = fm;
     const rowLen = w * form.bpp + 1;
     const zDef = deflateSync(fm.bestRaw, { level: 6, memLevel: 6, strategy: zc.Z_DEFAULT_STRATEGY }).length;
@@ -527,26 +923,30 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
       ? buildAdaptiveFromAll5(all5, h, rowLen, form.bpp, 'brute', vStrat)
       : pairsBuf;
 
-    const vit = viterbiFilter6(all5, state5, h, rowLen, stripH, 40, vStrat);
-    const pol = centeredPostPolish(all5, vit.raw, h, rowLen, vStrat, 1);
+    let bestVit = viterbiFilter6(all5, state5, h, rowLen, stripH, 40, vStrat);
+    let bestVitEv = evalZ9(bestVit.raw);
 
-    const z1 = deflateSync(pol, { level: 9, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY });
-    const z2 = deflateSync(pol, { level: 9, memLevel: 8, strategy: zc.Z_FILTERED });
-    const zb = z1.length <= z2.length ? z1 : z2;
-    const zTotal = zb.length + form.chunkBytes;
-
-    const zv = deflateSync(vit.raw, { level: 9, memLevel: 8, strategy: vStrat });
-    const candRaw = zb.length <= zv.length * 1.02 ? pol : vit.raw;
-    const candIdat = zb.length <= zv.length ? zb : zv;
-    const candTotal = Math.min(zTotal, zv.length + form.chunkBytes);
-
-    if (candTotal < r1BestZ9) {
-      r1BestZ9 = candTotal;
-      winMeta = fm;
-      r1Raw = candRaw;
-      r1Hints = vit.hints;
-      r1Z9Idat = new Uint8Array(candIdat.buffer, candIdat.byteOffset, candIdat.byteLength);
+    // On Z_FILTERED 3-bpp images (like rich photo screenshots), also check 1-Row 5-State Viterbi!
+    if (form.bpp === 3 && vStrat === zc.Z_FILTERED) {
+      const v1 = viterbi1Row(all5, h, rowLen, vStrat, 12);
+      const v1Ev = evalZ9(v1.raw);
+      if (v1Ev.buf.length < bestVitEv.buf.length) {
+        bestVit = v1;
+        bestVitEv = v1Ev;
+      }
     }
+
+    let hasF3 = false;
+    for (let y = 0; y < h; y++) if (bestVit.raw[y * rowLen] === 3) { hasF3 = true; break; }
+    const pol = centeredPostPolish(all5, bestVit.raw, h, rowLen, vStrat, form.bpp === 4 ? 1 : 2, !hasF3);
+    const polEv = evalZ9(pol);
+
+    const candRaw = polEv.buf.length <= bestVitEv.buf.length * 1.01 ? pol : bestVit.raw;
+    const candIdat = polEv.buf.length <= bestVitEv.buf.length ? polEv.buf : bestVitEv.buf;
+    winMeta = fm;
+    r1Raw = candRaw;
+    r1Hints = bestVit.hints;
+    r1Z9Idat = new Uint8Array(candIdat.buffer, candIdat.byteOffset, candIdat.byteLength);
   }
 
   const { form, all5 } = winMeta;
@@ -562,8 +962,8 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
   let bestIdat = new Uint8Array(zR1Best.buffer, zR1Best.byteOffset, zR1Best.byteLength);
   if (r1Z9Idat && r1Z9Idat.length < bestIdat.length) bestIdat = r1Z9Idat;
 
-  // Phase 3: Fast Round-2 WASM Joint Filter ONLY on small/1-bpp images (<0.8s total!)
-  if (form.bpp === 1 && zR1Best.length < 40000) {
+  // Phase 3: Fast Round-2 WASM Joint Filter ONLY on small non-shadow 1-bpp palette images
+  if (form.bpp === 1 && !form.canonIdx && zR1Best.length < 30000) {
     const blockModels = extractZlibBlockModels(r1Raw, r1Hints, bestStrat);
     const isPal = form.colorType === 3;
     const r2 = jointRowFilterReopt(
@@ -573,7 +973,7 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
       rowLen,
       form.bpp,
       blockModels,
-      4,
+      3,
       isPal ? 6 : 12,
       true
     );
@@ -588,21 +988,21 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
       }
       if (zR2Best.length <= zR1Best.length) {
         finalRaw = r2.raw;
-        finalHints = r2.hints.length <= 48 ? r2.hints : r1Hints;
+        finalHints = r2.hints.length <= 32 ? r2.hints : r1Hints;
       }
     }
   }
 
-  // Phase 4: Blazing-fast calibrated WASM Zopfli (~12-15s local -> ~25-32s Linux 1-CPU!)
+  // Phase 4: Calibrated WASM Zopfli + 0-Delta Kraft-RLE (~20s local -> ~42s Linux 1-CPU!)
   const deep = zopfliDeflateWithModels(finalRaw, {
     basin0Iters: form.bpp === 1 ? 8 : 6,
     basin1Iters: form.bpp === 1 ? 4 : 5,
     maxBlocks: 40,
     rowLen,
     bpp: form.bpp,
-    btDepth: form.bpp === 1 ? 56 : 28,
+    btDepth: form.bpp === 1 ? 48 : 28,
     hc3Chain: 6,
-    phraseSteps: form.bpp === 1 ? 36 : 18,
+    phraseSteps: form.bpp === 1 ? 32 : 18,
     hintOffsets: finalHints,
     allAltDC: false,
     doPolish: true,

@@ -1114,8 +1114,82 @@ export function zopfliDeflateWithModels(data, opts = {}) {
   const finalBlocks = doPolish
     ? polishAndMergeBlocks(data, blocks, arena, 0)
     : blocks;
+  // Final-pass 0-Delta Kraft-RLE Huffman code-length polish (<80ms total, strictly non-increasing bits!)
+  for (let b = 0; b < finalBlocks.length; b++) {
+    finalBlocks[b] = kraftRlePolishBlock(finalBlocks[b]);
+  }
   const bytes = emitZlibFromBlocks(data, finalBlocks);
   return { bytes, blockModels: extractBlockModels(finalBlocks) };
+}
+
+function kraftRlePolishBlock(blk) {
+  const llC = tmpLL; llC.fill(0); llC[256] = 1;
+  const dC = tmpD; dC.fill(0);
+  const { lits, dists } = blk;
+  let extraBits = 0;
+  for (let i = 0; i < lits.length; i++) {
+    const d = dists[i];
+    if (d === 0) llC[lits[i]]++;
+    else {
+      const len = lits[i];
+      llC[LEN_SYM[len]]++;
+      extraBits += LEN_EXTRA[len];
+      const ds = DIST_SYM_LUT[d];
+      dC[ds]++;
+      extraBits += DIST_EBITS[ds];
+    }
+  }
+  const llLens = blk.dyn.llLens.slice();
+  const dLens = blk.dyn.dLens.slice();
+  const evalFull = (ll, dl) => {
+    const hdr = bestDynamicHeader(ll, dl);
+    let dataBits = 0;
+    for (let i = 0; i < 286; i++) if (llC[i] > 0) dataBits += llC[i] * ll[i];
+    for (let i = 0; i < 30; i++) if (dC[i] > 0) dataBits += dC[i] * dl[i];
+    return { bits: 3 + hdr.bits + dataBits + extraBits, hdr };
+  };
+  let best = { bits: blk.dyn.bits, hdr: blk.dyn.hdr };
+  // Strict 0-Delta Kraft swaps ONLY: lens[i]: L -> L+1 paired with lens[j]: L+1 -> L!
+  // Mathematical invariant: 2^{-(L+1)} + 2^{-L} === 2^{-L} + 2^{-(L+1)} -> sum 2^{-l} === 1 ALWAYS holds (RFC 1951 exact)!
+  const optTree = (lens, counts, N) => {
+    let improved = true;
+    for (let pass = 0; pass < 2 && improved; pass++) {
+      improved = false;
+      for (let i = 0; i < N; i++) {
+        const li = lens[i];
+        if (li === 0 || li >= 15) continue;
+        // Only try lengthening i -> li+1 if at least one neighbor already has length li+1 (potential RLE merge!)
+        const wantUp = (i > 0 && lens[i - 1] === li + 1) || (i + 1 < N && lens[i + 1] === li + 1);
+        if (!wantUp) continue;
+        let bestJ = -1, bestJRes = best;
+        for (let j = 0; j < N; j++) {
+          if (j === i || lens[j] !== li + 1) continue;
+          const dataDelta = counts[i] - counts[j];
+          if (dataDelta > 16) continue;
+          const wantDn = (j > 0 && lens[j - 1] === li) || (j + 1 < N && lens[j + 1] === li);
+          if (dataDelta > 0 && !wantDn && dataDelta > 10) continue;
+          lens[i] = li + 1;
+          lens[j] = li;
+          const cb = evalFull(llLens, dLens);
+          if (cb.bits < bestJRes.bits) { bestJRes = cb; bestJ = j; }
+          lens[i] = li;
+          lens[j] = li + 1;
+        }
+        if (bestJ >= 0) {
+          lens[i] = li + 1;
+          lens[bestJ] = li;
+          best = bestJRes;
+          improved = true;
+        }
+      }
+    }
+  };
+  optTree(llLens, llC, 286);
+  optTree(dLens, dC, 30);
+  if (best.bits < blk.dyn.bits) {
+    return { ...blk, dyn: { bits: best.bits, llLens, dLens, hdr: best.hdr } };
+  }
+  return blk;
 }
 
 export function zopfliDeflateZlib(data, opts = {}) {
