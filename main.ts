@@ -1,7 +1,70 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { deflateRawSync, deflateSync, inflateSync, constants as zc } from 'node:zlib';
+import { createDeflateRaw, deflateSync, inflateSync, constants as zc } from 'node:zlib';
 import { zopfliDeflateWithModels, extractZlibBlockModels, jointRowFilterReopt } from './zopfli.mjs';
+
+const ZLIB_OUT = Buffer.allocUnsafe(262144);
+
+interface RawMeasurer {
+  measure(buf: Uint8Array): number;
+  close(): void;
+}
+
+function createRawMeasurer(level: number, memLevel: number, strategy: number, dictionary?: Uint8Array): RawMeasurer {
+  const opts: any = dictionary && dictionary.length > 0
+    ? { level, memLevel, strategy, chunkSize: 64, dictionary }
+    : { level, memLevel, strategy, chunkSize: 64 };
+  const eng: any = createDeflateRaw(opts);
+  const handle = eng._handle;
+  const state: Uint32Array = eng._writeState;
+  let used = false;
+  return {
+    measure(buf: Uint8Array): number {
+      if (used) handle.reset();
+      used = true;
+      let total = 0;
+      let inOff = 0;
+      const inLen = buf.length;
+      while (true) {
+        handle.writeSync(zc.Z_FINISH, buf, inOff, inLen - inOff, ZLIB_OUT, 0, ZLIB_OUT.length);
+        const availOut = state[0];
+        const availIn = state[1];
+        total += ZLIB_OUT.length - availOut;
+        inOff = inLen - availIn;
+        if (availIn === 0 && availOut > 0) break;
+      }
+      return total;
+    },
+    close(): void {
+      handle.close();
+    },
+  };
+}
+
+function createStreamMeasurer(level: number, memLevel: number, strategy: number): RawMeasurer {
+  const eng: any = createDeflateRaw({ level, memLevel, strategy, chunkSize: 64 });
+  const handle = eng._handle;
+  const state: Uint32Array = eng._writeState;
+  return {
+    measure(buf: Uint8Array): number {
+      let total = 0;
+      let inOff = 0;
+      const inLen = buf.length;
+      while (true) {
+        handle.writeSync(zc.Z_SYNC_FLUSH, buf, inOff, inLen - inOff, ZLIB_OUT, 0, ZLIB_OUT.length);
+        const availOut = state[0];
+        const availIn = state[1];
+        total += ZLIB_OUT.length - availOut;
+        inOff = inLen - availIn;
+        if (availIn === 0 && availOut > 0) break;
+      }
+      return total >= 4 ? total - 4 : total;
+    },
+    close(): void {
+      handle.close();
+    },
+  };
+}
 
 const PNG_SIG = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
 
@@ -172,28 +235,34 @@ function buildAdaptiveFromAll5(
     const before = mode === 'brute' ? out.subarray(Math.max(0, at - 32768), at) : null;
     let bestT = 0;
     let bestCost = Infinity;
-    for (let t = 0; t < 5; t++) {
-      const row = all5[t].subarray(at, at + rowLen);
-      let cost = 0;
-      if (mode === 'minsum') {
-        for (let i = 1; i < rowLen; i++) {
-          const v = row[i];
-          cost += v < 128 ? v : 256 - v;
-        }
-      } else if (mode === 'pairs') {
-        stamp++;
-        for (let i = 1 + bpp; i < rowLen; i++) {
-          const p = (row[i - bpp] << 8) | row[i];
-          if (seen![p] !== stamp) { seen![p] = stamp; cost++; }
-        }
-      } else {
-        const st = t === 0 ? zc.Z_DEFAULT_STRATEGY : strat;
-        cost = deflateRawSync(
-          row,
-          before!.length === 0 ? { level: 4, memLevel: 5, strategy: st } : { level: 4, memLevel: 5, strategy: st, dictionary: before! }
-        ).length;
+    if (mode === 'brute') {
+      const mDef = createRawMeasurer(4, 5, zc.Z_DEFAULT_STRATEGY, before!);
+      const mStrat = strat === zc.Z_DEFAULT_STRATEGY ? mDef : createRawMeasurer(4, 5, strat, before!);
+      for (let t = 0; t < 5; t++) {
+        const row = all5[t].subarray(at, at + rowLen);
+        const cost = (t === 0 ? mDef : mStrat).measure(row);
+        if (cost < bestCost) { bestCost = cost; bestT = t; }
       }
-      if (cost < bestCost) { bestCost = cost; bestT = t; }
+      mDef.close();
+      if (mStrat !== mDef) mStrat.close();
+    } else {
+      for (let t = 0; t < 5; t++) {
+        const row = all5[t].subarray(at, at + rowLen);
+        let cost = 0;
+        if (mode === 'minsum') {
+          for (let i = 1; i < rowLen; i++) {
+            const v = row[i];
+            cost += v < 128 ? v : 256 - v;
+          }
+        } else {
+          stamp++;
+          for (let i = 1 + bpp; i < rowLen; i++) {
+            const p = (row[i - bpp] << 8) | row[i];
+            if (seen![p] !== stamp) { seen![p] = stamp; cost++; }
+          }
+        }
+        if (cost < bestCost) { bestCost = cost; bestT = t; }
+      }
     }
     out.set(all5[bestT].subarray(at, at + rowLen), at);
   }
@@ -216,6 +285,8 @@ function viterbiFilter6(
   const parent = Array.from({ length: nStrips }, () => new Int32Array(nStates).fill(-1));
   const ctxBytes = Math.min(32768, Math.max(stripH * 3, 12) * rowLen);
 
+  const freshM = createRawMeasurer(6, 6, strat);
+  const streamMs = Array.from({ length: nStates }, () => createStreamMeasurer(6, 6, strat));
   for (let s = 0; s < nStrips; s++) {
     const y0 = s * stripH;
     const y1 = Math.min(h, y0 + stripH);
@@ -223,15 +294,15 @@ function viterbiFilter6(
     const endB = y1 * rowLen;
     if (s === 0) {
       for (let t = 0; t < nStates; t++) {
-        dp[0][t] = deflateRawSync(states[t].subarray(startB, endB), { level: 6, memLevel: 6, strategy: strat }).length;
+        const sl = states[t].subarray(startB, endB);
+        dp[0][t] = freshM.measure(sl);
+        streamMs[t].measure(sl);
       }
     } else {
-      const dictStart = Math.max(0, startB - ctxBytes);
       for (let t = 0; t < nStates; t++) {
         const slice = states[t].subarray(startB, endB);
-        const sameDict = states[t].subarray(dictStart, startB);
-        const sameCost = deflateRawSync(slice, { level: 6, memLevel: 6, strategy: strat, dictionary: sameDict }).length;
-        const freshCost = deflateRawSync(slice, { level: 6, memLevel: 6, strategy: strat }).length + switchPen;
+        const sameCost = streamMs[t].measure(slice);
+        const freshCost = freshM.measure(slice) + switchPen;
         for (let pt = 0; pt < nStates; pt++) {
           const c = dp[s - 1][pt] + (pt === t ? sameCost : freshCost);
           if (c < dp[s][t]) { dp[s][t] = c; parent[s][t] = pt; }
@@ -239,6 +310,7 @@ function viterbiFilter6(
       }
     }
   }
+  for (let t = 0; t < nStates; t++) streamMs[t].close();
 
   const stripChoice = new Int32Array(nStrips);
   let bestT = 0;
@@ -271,12 +343,13 @@ function viterbiFilter6(
           const st = y < sp ? tL : tR;
           winBuf.set(states[st].subarray(y * rowLen, (y + 1) * rowLen), (y - winLo) * rowLen);
         }
-        const sz = deflateRawSync(winBuf, { level: 6, memLevel: 6, strategy: strat }).length;
+        const sz = freshM.measure(winBuf);
         if (sz < bestSz) { bestSz = sz; bestSplit = sp; }
       }
       for (let y = searchLo; y < searchHi; y++) rowState[y] = y < bestSplit ? tL : tR;
     }
   }
+  freshM.close();
 
   const raw = new Uint8Array(h * rowLen);
   const hints: number[] = [];
@@ -298,19 +371,22 @@ function viterbi1Row(
   const ctxRows = Math.min(16, Math.floor(32768 / rowLen));
   const dp = Array.from({ length: h }, () => new Float64Array(5).fill(1e18));
   const par = Array.from({ length: h }, () => new Int32Array(5).fill(-1));
+  const freshM = createRawMeasurer(6, 6, strat);
+  const streamMs = Array.from({ length: 5 }, () => createStreamMeasurer(6, 6, strat));
   for (let y = 0; y < h; y++) {
     const s = y * rowLen;
     const e = s + rowLen;
     if (y === 0) {
       for (let t = 0; t < 5; t++) {
-        dp[0][t] = deflateRawSync(all5[t].subarray(s, e), { level: 5, memLevel: 5, strategy: strat }).length;
+        const sl = all5[t].subarray(s, e);
+        dp[0][t] = freshM.measure(sl);
+        streamMs[t].measure(sl);
       }
     } else {
-      const ds = Math.max(0, s - ctxRows * rowLen);
       for (let t = 0; t < 5; t++) {
         const sl = all5[t].subarray(s, e);
-        const sameC = deflateRawSync(sl, { level: 5, memLevel: 5, strategy: strat, dictionary: all5[t].subarray(ds, s) }).length;
-        const freshC = deflateRawSync(sl, { level: 5, memLevel: 5, strategy: strat }).length + switchPen;
+        const sameC = streamMs[t].measure(sl);
+        const freshC = freshM.measure(sl) + switchPen;
         for (let pt = 0; pt < 5; pt++) {
           const c = dp[y - 1][pt] + (pt === t ? sameC : freshC);
           if (c < dp[y][t]) { dp[y][t] = c; par[y][t] = pt; }
@@ -318,6 +394,8 @@ function viterbi1Row(
       }
     }
   }
+  freshM.close();
+  for (let t = 0; t < 5; t++) streamMs[t].close();
   const rowState = new Uint8Array(h);
   let best = 0;
   for (let t = 1; t < 5; t++) if (dp[h - 1][t] < dp[h - 1][best]) best = t;
@@ -620,17 +698,16 @@ function centeredPostPolish(
     const dLo = Math.max(0, yLo * rowLen - dictRows * rowLen);
     const dict = out.subarray(dLo, yLo * rowLen);
     const curT = out[y * rowLen];
-    const opts = dict.length
-      ? { level: 5, memLevel: 5, strategy: strat, dictionary: dict }
-      : { level: 5, memLevel: 5, strategy: strat };
-    let bestCost = deflateRawSync(wSlice, opts).length;
+    const rowM = createRawMeasurer(6, 6, strat, dict.length ? dict : undefined);
+    let bestCost = rowM.measure(wSlice);
     let winT = curT;
     for (let t = 0; t < 5; t++) {
       if (t === curT || (skipF3 && t === 3)) continue;
       wSlice.set(all5[t].subarray(y * rowLen, (y + 1) * rowLen), (y - yLo) * rowLen);
-      const c = deflateRawSync(wSlice, opts).length;
+      const c = rowM.measure(wSlice);
       if (c < bestCost) { bestCost = c; winT = t; }
     }
+    rowM.close();
     if (winT !== curT) {
       out.set(all5[winT].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
     }
@@ -1153,7 +1230,9 @@ function buildOverlappedDb4Form(
               b2.set(idx.subarray(src, src + w), r * rowLen + 1);
             }
           }
-          useF2 = deflateRawSync(b2, { level: 4, memLevel: 5 }).length < deflateRawSync(b0, { level: 4, memLevel: 5 }).length;
+          const bandM = createRawMeasurer(4, 5, zc.Z_DEFAULT_STRATEGY);
+          useF2 = bandM.measure(b2) < bandM.measure(b0);
+          bandM.close();
         }
         for (let r = 0; r < span; r++) {
           const yy = y0 + r;
@@ -1214,11 +1293,14 @@ function buildOverlappedDb4Form(
   for (const cc of candConfigs) {
     for (const useF1 of [false, true]) {
       const res = buildConfig(cc.sel, cc.trigs, DB4_TEMPLATES[0], useF1, 25, false);
-      if (res) screened.push(res);
+      if (res) {
+        screened.push(res);
+        screened.sort((a, b) => a.totFast - b.totFast);
+        if (screened.length > 2) screened.length = 2;
+      }
     }
   }
   if (screened.length === 0) return null;
-  screened.sort((a, b) => a.totFast - b.totFast);
 
   let bestScore = Infinity;
   let bestZ9 = Infinity;
@@ -1430,6 +1512,8 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
   if (db4Candidate) {
     const stdZ9 = deflateSync(formMetas[0].bestRaw, { level: 9, memLevel: 8 }).length + formMetas[0].form.chunkBytes;
     if (db4Candidate.totalZ9 + 100 < stdZ9) {
+      forms.length = 0;
+      formMetas.length = 0;
       let bestDb4Idat = db4Candidate.z9Idat;
       const rowLenDb4 = w + 1;
       const deepDb4 = zopfliDeflateWithModels(db4Candidate.raw, {
@@ -1442,13 +1526,14 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
         hc3Chain: 6,
         phraseSteps: 36,
         hintOffsets: db4Candidate.hints,
-        allAltDC: true,
+        allAltDC: false,
         doPolish: true,
         preferLiteralBasin: false,
       });
       if (deepDb4.bytes.length < bestDb4Idat.length) bestDb4Idat = deepDb4.bytes;
       return buildPng(w, h, 3, bestDb4Idat, db4Candidate.plte, null);
     }
+    db4Candidate = null;
   }
 
   // Phase 2: Adaptive Viterbi (1-Row + 6-State) + Centered L4 Post-Polish + f0-Row Revert!
@@ -1555,7 +1640,7 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
 
     let hasF3 = false;
     for (let y = 0; y < h; y++) if (bestVit.raw[y * rowLen] === 3) { hasF3 = true; break; }
-    const pol = centeredPostPolish(all5, bestVit.raw, h, rowLen, vStrat, 1, !hasF3);
+    const pol = centeredPostPolish(all5, bestVit.raw, h, rowLen, vStrat, form.bpp === 4 ? 1 : 2, !hasF3);
     const polEv = evalZ9(pol);
 
     const candRaw = polEv.buf.length <= bestVitEv.buf.length * 1.01 ? pol : bestVit.raw;
@@ -1610,16 +1695,20 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     }
   }
 
-  // Phase 4: Calibrated WASM Zopfli + 0-Delta Kraft-RLE (~14s local -> ~38s Linux 1-CPU, 22s safety margin!)
+  // Free all non-winning candidate filter buffers before WASM Zopfli to keep RSS far under 512 MiB!
+  forms.length = 0;
+  formMetas.length = 0;
+
+  // Phase 4: Calibrated WASM Zopfli + 0-Delta Kraft-RLE (~18s local -> ~28s Linux 1-CPU, >30s safety margin!)
   const deep = zopfliDeflateWithModels(finalRaw, {
-    basin0Iters: form.bpp === 1 ? 7 : 4,
-    basin1Iters: form.bpp === 1 ? 3 : 2,
+    basin0Iters: form.bpp === 1 ? 8 : 5,
+    basin1Iters: form.bpp === 1 ? 4 : 4,
     maxBlocks: 40,
     rowLen,
     bpp: form.bpp,
-    btDepth: form.bpp === 1 ? 40 : 20,
+    btDepth: form.bpp === 1 ? 48 : 24,
     hc3Chain: 6,
-    phraseSteps: form.bpp === 1 ? 26 : 14,
+    phraseSteps: form.bpp === 1 ? 30 : 16,
     hintOffsets: finalHints,
     allAltDC: false,
     doPolish: true,

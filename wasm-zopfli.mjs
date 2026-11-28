@@ -1114,7 +1114,7 @@ function compileWasmModule() {
 }
 
 const WASM_MOD = compileWasmModule();
-let wasmMem = new WebAssembly.Memory({ initial: 512 });
+let wasmMem = new WebAssembly.Memory({ initial: 256 });
 let wasmInst = new WebAssembly.Instance(WASM_MOD, { env: { mem: wasmMem } });
 let u8 = new Uint8Array(wasmMem.buffer);
 let u16 = new Uint16Array(wasmMem.buffer);
@@ -1135,8 +1135,7 @@ export function ensureWasmBytes(needed) {
   if (needed <= wasmMem.buffer.byteLength) return;
   const curPages = wasmMem.buffer.byteLength >>> 16;
   const needPages = ((needed + 65535) >>> 16);
-  const growPages = Math.max(needPages - curPages, Math.min(curPages, 512));
-  wasmMem.grow(growPages);
+  wasmMem.grow(needPages - curPages);
   refreshViews();
 }
 
@@ -1159,17 +1158,25 @@ const align8 = (x) => (x + 7) & ~7;
 export function allocateImageArena(N, maxEdges) {
   let ptr = MEM.BASE_DYN;
   const dataPtr = ptr; ptr = align8(ptr + N + 16);
-  const same1Ptr = ptr; ptr = align8(ptr + (N + 2) * 2);
-  const sameBppPtr = ptr; ptr = align8(ptr + (N + 2) * 2);
   const offsetsPtr = ptr; ptr = align8(ptr + (N + 2) * 4);
-  const dpCostPtr = ptr; ptr = align8(ptr + (N + 2) * 8);
-  const dpLenPtr = ptr; ptr = align8(ptr + (N + 2) * 2);
-  const dpDistPtr = ptr; ptr = align8(ptr + (N + 2) * 2);
-  const outLitsPtr = ptr; ptr = align8(ptr + (N + 2) * 2);
-  const outDistsPtr = ptr; ptr = align8(ptr + (N + 2) * 2);
-  const outPosPtr = ptr; ptr = align8(ptr + (N + 2) * 4);
   const edgesPtr = ptr; ptr = align8(ptr + maxEdges * 4);
-  ensureWasmBytes(ptr + 65536);
+  // Scratch region aliased cleanly across disjoint phases (buildGraph -> backwardDP phase 1 -> traceback):
+  //   buildGraph uses:       same1 (2*(N+2)), sameBpp (2*(N+2))
+  //   backwardDP DP uses:    dpLen (2*(N+2)), dpDist (2*(N+2)), dpCost (8*(N+2))
+  //   backwardDP traceback:  reads dpLen/dpDist/dataPtr only; writes outLits/outDists/outPos into dead dpCost!
+  const scratchPtr = ptr;
+  const same1Ptr = scratchPtr;
+  const sameBppPtr = align8(same1Ptr + (N + 2) * 2);
+  const dpLenPtr = scratchPtr;
+  const dpDistPtr = align8(dpLenPtr + (N + 2) * 2);
+  const dpCostPtr = align8(dpDistPtr + (N + 2) * 2);
+  const outLitsPtr = dpCostPtr;
+  const outDistsPtr = align8(outLitsPtr + (N + 2) * 2);
+  const outPosPtr = align8(outDistsPtr + (N + 2) * 2);
+  const endBuild = align8(sameBppPtr + (N + 2) * 2);
+  const endDpCost = align8(dpCostPtr + (N + 2) * 8);
+  const endOut = align8(outPosPtr + (N + 2) * 4);
+  ensureWasmBytes(Math.max(endBuild, endDpCost, endOut) + 65536);
   return {
     dataPtr, same1Ptr, sameBppPtr, offsetsPtr, dpCostPtr, dpLenPtr, dpDistPtr,
     outLitsPtr, outDistsPtr, outPosPtr, edgesPtr, maxEdges

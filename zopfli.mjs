@@ -1067,7 +1067,9 @@ export function zopfliDeflateWithModels(data, opts = {}) {
   const N = data.length;
   const { probes, strideDSymMask } = buildProbeList(rowLen, bpp);
 
-  const maxEdges = Math.max(262144, N * 6);
+  const maxEdges = bpp === 1
+    ? Math.max(262144, Math.floor(N * 4.5))
+    : Math.max(262144, Math.floor(N * 3.1));
   const arena = allocateImageArena(N, maxEdges);
   // Keep ALL 2D row-stride distance symbols + short distances (dSym 0..9) -> 3x faster & equal/better!
   const altMaskFilter = allAltDC ? 0x3fffffff : (strideDSymMask | 0x3ff);
@@ -1083,11 +1085,9 @@ export function zopfliDeflateWithModels(data, opts = {}) {
   for (let i = 257; i < 286; i++) initLit[i] = 8.5;
   for (let i = 0; i < 30; i++) initDist[i] = 6.0;
 
+  // splitTokensIntoBlocks only reads the views and never calls runDP -> zero-copy (saves ~30 MB on RGBA!)
   const p1Res = runDP(0, N, arena, initLit, initDist, true);
-  const p1Lits = p1Res.litsView.slice();
-  const p1Dists = p1Res.distsView.slice();
-  const p1Pos = p1Res.posView.slice();
-  const splitOffsets = splitTokensIntoBlocks(p1Lits, p1Dists, p1Pos, 0, N, maxBlocks, hintOffsets);
+  const splitOffsets = splitTokensIntoBlocks(p1Res.litsView, p1Res.distsView, p1Res.posView, 0, N, maxBlocks, hintOffsets);
 
   const blocks = [];
   for (let b = 0; b < splitOffsets.length - 1; b++) {
