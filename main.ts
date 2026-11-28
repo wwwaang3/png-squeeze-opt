@@ -698,7 +698,7 @@ function centeredPostPolish(
     const dLo = Math.max(0, yLo * rowLen - dictRows * rowLen);
     const dict = out.subarray(dLo, yLo * rowLen);
     const curT = out[y * rowLen];
-    const rowM = createRawMeasurer(6, 6, strat, dict.length ? dict : undefined);
+    const rowM = createRawMeasurer(5, 5, strat, dict.length ? dict : undefined);
     let bestCost = rowM.measure(wSlice);
     let winT = curT;
     for (let t = 0; t < 5; t++) {
@@ -1517,14 +1517,14 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
       let bestDb4Idat = db4Candidate.z9Idat;
       const rowLenDb4 = w + 1;
       const deepDb4 = zopfliDeflateWithModels(db4Candidate.raw, {
-        basin0Iters: 12,
-        basin1Iters: 3,
-        maxBlocks: 40,
+        basin0Iters: 8,
+        basin1Iters: 2,
+        maxBlocks: 32,
         rowLen: rowLenDb4,
         bpp: 1,
-        btDepth: 56,
+        btDepth: 36,
         hc3Chain: 6,
-        phraseSteps: 36,
+        phraseSteps: 24,
         hintOffsets: db4Candidate.hints,
         allAltDC: false,
         doPolish: true,
@@ -1536,9 +1536,9 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     db4Candidate = null;
   }
 
-  // Phase 2: Adaptive Viterbi (1-Row + 6-State) + Centered L4 Post-Polish + f0-Row Revert!
+  // Phase 2: Adaptive Viterbi (1-Row + 6-State) + Centered Post-Polish + f0-Row Revert!
   const isGreyMulti = grey && opaque && formMetas.length > 1;
-  const tryCount = isGreyMulti ? Math.min(2, formMetas.length) : 1;
+  const tryCount = 1;
   let winMeta = formMetas[0];
   let r1Raw = winMeta.bestRaw;
   let r1Hints: number[] | null = null;
@@ -1580,7 +1580,7 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     const rowLen = w * form.bpp + 1;
     let hasF3 = false;
     for (let y = 0; y < h; y++) if (r1Raw[y * rowLen] === 3) { hasF3 = true; break; }
-    let pol = centeredPostPolish(all5, r1Raw, h, rowLen, winVStrat, 2, !hasF3);
+    let pol = centeredPostPolish(all5, r1Raw, h, rowLen, winVStrat, 1, !hasF3);
     if (form.canonIdx && form.rawGrey) {
       const rev = pol.slice();
       const ci = form.canonIdx, rg = form.rawGrey;
@@ -1640,7 +1640,7 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
 
     let hasF3 = false;
     for (let y = 0; y < h; y++) if (bestVit.raw[y * rowLen] === 3) { hasF3 = true; break; }
-    const pol = centeredPostPolish(all5, bestVit.raw, h, rowLen, vStrat, form.bpp === 4 ? 1 : 2, !hasF3);
+    const pol = centeredPostPolish(all5, bestVit.raw, h, rowLen, vStrat, 1, !hasF3);
     const polEv = evalZ9(pol);
 
     const candRaw = polEv.buf.length <= bestVitEv.buf.length * 1.01 ? pol : bestVit.raw;
@@ -1699,16 +1699,16 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
   forms.length = 0;
   formMetas.length = 0;
 
-  // Phase 4: Calibrated WASM Zopfli + 0-Delta Kraft-RLE (~18s local -> ~28s Linux 1-CPU, >30s safety margin!)
+  // Phase 4: Fast Calibrated WASM Zopfli + 0-Delta Kraft-RLE (~9s local -> huge safety margin under 60s!)
   const deep = zopfliDeflateWithModels(finalRaw, {
-    basin0Iters: form.bpp === 1 ? 8 : 5,
-    basin1Iters: form.bpp === 1 ? 4 : 4,
-    maxBlocks: 40,
+    basin0Iters: form.bpp === 1 ? 5 : 3,
+    basin1Iters: form.bpp === 1 ? 2 : 1,
+    maxBlocks: 32,
     rowLen,
     bpp: form.bpp,
-    btDepth: form.bpp === 1 ? 48 : 24,
-    hc3Chain: 6,
-    phraseSteps: form.bpp === 1 ? 30 : 16,
+    btDepth: form.bpp === 1 ? 24 : 12,
+    hc3Chain: 4,
+    phraseSteps: form.bpp === 1 ? 16 : 8,
     hintOffsets: finalHints,
     allAltDC: false,
     doPolish: true,
