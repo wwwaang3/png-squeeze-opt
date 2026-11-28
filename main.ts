@@ -1,7 +1,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateRawSync, deflateSync, inflateSync, constants as zc } from 'node:zlib';
-import { zopfliDeflateZlib } from './zopfli.mjs';
+import { zopfliDeflateWithModels, extractZlibBlockModels, jointRowFilterReopt } from './zopfli.mjs';
 
 const PNG_SIG = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
 
@@ -160,6 +160,7 @@ function buildAdaptiveFromAll5(
   all5: Uint8Array[],
   h: number,
   rowLen: number,
+  bpp: number,
   mode: 'minsum' | 'pairs' | 'brute',
   strat: number = zc.Z_DEFAULT_STRATEGY
 ): Uint8Array {
@@ -181,8 +182,8 @@ function buildAdaptiveFromAll5(
         }
       } else if (mode === 'pairs') {
         stamp++;
-        for (let i = 2; i < rowLen; i++) {
-          const p = (row[i - 1] << 8) | row[i];
+        for (let i = 1 + bpp; i < rowLen; i++) {
+          const p = (row[i - bpp] << 8) | row[i];
           if (seen![p] !== stamp) { seen![p] = stamp; cost++; }
         }
       } else {
@@ -213,7 +214,7 @@ function viterbiFilter6(
   const nStrips = Math.ceil(h / stripH);
   const dp = Array.from({ length: nStrips }, () => new Float64Array(nStates).fill(1e18));
   const parent = Array.from({ length: nStrips }, () => new Int32Array(nStates).fill(-1));
-  const ctxBytes = Math.min(32768, Math.max(stripH * 2, 16) * rowLen);
+  const ctxBytes = Math.min(32768, Math.max(stripH * 3, 12) * rowLen);
 
   for (let s = 0; s < nStrips; s++) {
     const y0 = s * stripH;
@@ -292,24 +293,25 @@ function centeredPostPolish(
   initRaw: Uint8Array,
   h: number,
   rowLen: number,
-  strat: number
+  strat: number,
+  winR = 2
 ): Uint8Array {
   const out = initRaw.slice();
-  const winR = 2;
   const winBuf = new Uint8Array((2 * winR + 1) * rowLen);
+  const dictRows = Math.min(16, Math.floor(32768 / rowLen));
   for (let y = 0; y < h; y++) {
     const yLo = Math.max(0, y - winR);
     const yHi = Math.min(h, y + winR + 1);
     const wLen = (yHi - yLo) * rowLen;
     const wSlice = winBuf.subarray(0, wLen);
     wSlice.set(out.subarray(yLo * rowLen, yHi * rowLen));
-    const dLo = Math.max(0, yLo * rowLen - Math.min(32768, 8 * rowLen));
+    const dLo = Math.max(0, yLo * rowLen - dictRows * rowLen);
     const dict = out.subarray(dLo, yLo * rowLen);
+    const curT = out[y * rowLen];
     const opts = dict.length
       ? { level: 6, memLevel: 8, strategy: strat, dictionary: dict }
       : { level: 6, memLevel: 8, strategy: strat };
     let bestCost = deflateRawSync(wSlice, opts).length;
-    const curT = out[y * rowLen];
     let winT = curT;
     for (let t = 0; t < 5; t++) {
       if (t === curT) continue;
@@ -373,18 +375,7 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
 
   if (!tooManyColors) {
     const entries = Array.from(freqMap.entries());
-    const makePalForm = (order: 'freq' | 'luma') => {
-      const sorted = entries.slice().sort((a, b) => {
-        const aa = a[0] & 0xff, ba = b[0] & 0xff;
-        if ((aa < 255) !== (ba < 255)) return aa < 255 ? -1 : 1;
-        if (aa < 255 && aa !== ba) return aa - ba;
-        if (order === 'luma') {
-          const la = ((a[0] >>> 24) & 0xff) * 299 + ((a[0] >>> 16) & 0xff) * 587 + ((a[0] >>> 8) & 0xff) * 114;
-          const lb = ((b[0] >>> 24) & 0xff) * 299 + ((b[0] >>> 16) & 0xff) * 587 + ((b[0] >>> 8) & 0xff) * 114;
-          return la - lb || (a[0] - b[0]);
-        }
-        return b[1] - a[1] || (a[0] - b[0]);
-      });
+    const buildPalForm = (sorted: [number, number][]) => {
       const map = new Map<number, number>();
       const plte = new Uint8Array(sorted.length * 3);
       let lastNonOpaque = -1;
@@ -407,9 +398,66 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
       }
       const chunkBytes = (12 + plte.length) + (trns ? 12 + trns.length : 0);
       forms.push({ colorType: 3, bpp: 1, samples: s, plte, trns, chunkBytes });
+      return s;
     };
-    makePalForm('freq');
-    if (opaque) makePalForm('luma');
+
+    const freqSorted = entries.slice().sort((a, b) => {
+      const aa = a[0] & 0xff, ba = b[0] & 0xff;
+      if ((aa < 255) !== (ba < 255)) return aa < 255 ? -1 : 1;
+      if (aa < 255 && aa !== ba) return aa - ba;
+      return b[1] - a[1] || (a[0] - b[0]);
+    });
+    const freqSamples = buildPalForm(freqSorted);
+
+    if (opaque) {
+      const lumaSorted = entries.slice().sort((a, b) => {
+        const la = ((a[0] >>> 24) & 0xff) * 299 + ((a[0] >>> 16) & 0xff) * 587 + ((a[0] >>> 8) & 0xff) * 114;
+        const lb = ((b[0] >>> 24) & 0xff) * 299 + ((b[0] >>> 16) & 0xff) * 587 + ((b[0] >>> 8) & 0xff) * 114;
+        return la - lb || (a[0] - b[0]);
+      });
+      buildPalForm(lumaSorted);
+
+      // Co-occurrence 2-opt palette ordering (anchors index 0 = top color for f0 filter byte alignment!)
+      const K = freqSorted.length;
+      if (K >= 4 && K <= 64) {
+        const W = Array.from({ length: K }, () => new Int32Array(K));
+        for (let y = 0; y < h; y++) {
+          const row = y * w;
+          for (let x = 0; x < w; x++) {
+            const u = freqSamples[row + x];
+            if (x + 1 < w) { const v = freqSamples[row + x + 1]; if (u !== v) { W[u][v]++; W[v][u]++; } }
+            if (y + 1 < h) { const v = freqSamples[row + w + x]; if (u !== v) { W[u][v]++; W[v][u]++; } }
+          }
+        }
+        const used = new Uint8Array(K);
+        const ord = [0];
+        used[0] = 1;
+        while (ord.length < K) {
+          const last = ord[ord.length - 1];
+          let bestV = -1, bestW = -1;
+          for (let v = 0; v < K; v++) if (!used[v] && W[last][v] > bestW) { bestW = W[last][v]; bestV = v; }
+          used[bestV] = 1; ord.push(bestV);
+        }
+        const scoreOrd = (o: number[]) => {
+          const pos = new Int32Array(K);
+          for (let i = 0; i < K; i++) pos[o[i]] = i;
+          let sum = 0;
+          for (let u = 0; u < K; u++) for (let v = u + 1; v < K; v++) if (W[u][v]) sum += W[u][v] * Math.abs(pos[u] - pos[v]);
+          return sum;
+        };
+        let curS = scoreOrd(ord);
+        for (let pass = 0; pass < 8; pass++) {
+          let imp = false;
+          for (let i = 1; i < K; i++) for (let j = i + 1; j < K; j++) {
+            const t = ord[i]; ord[i] = ord[j]; ord[j] = t;
+            const ns = scoreOrd(ord);
+            if (ns < curS) { curS = ns; imp = true; } else { ord[j] = ord[i]; ord[i] = t; }
+          }
+          if (!imp) break;
+        }
+        buildPalForm(ord.map((idx) => freqSorted[idx]));
+      }
+    }
   }
 
   if (grey || tooManyColors) {
@@ -435,109 +483,136 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     }
   }
 
-  interface Candidate {
-    form: Form;
-    raw: Uint8Array;
-    hints: number[] | null;
-    z9Bytes: number;
-    z9Idat: Uint8Array;
-  }
-
-  let bestCand: Candidate | null = null;
-  const evalCand = (form: Form, raw: Uint8Array, hints: number[] | null, fullLevel = true) => {
-    const z1 = deflateSync(raw, { level: fullLevel ? 9 : 6, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY });
-    const z2 = fullLevel
-      ? deflateSync(raw, { level: 9, memLevel: 8, strategy: zc.Z_FILTERED })
-      : z1;
-    const zBest = z1.length <= z2.length ? z1 : z2;
-    const total = zBest.length + form.chunkBytes;
-    if (!bestCand || total < bestCand.z9Bytes) {
-      bestCand = {
-        form,
-        raw,
-        hints,
-        z9Bytes: total,
-        z9Idat: new Uint8Array(zBest.buffer, zBest.byteOffset, zBest.byteLength)
-      };
-    }
-    return total;
-  };
-
-  // Phase 1: Ultra-fast L6 screen across all candidate forms to pick winning form!
-  interface FormMeta { form: Form; all5: Uint8Array[]; pairsBuf: Uint8Array; bestFast: number; }
+  // Phase 1: Fast L6 screen across all candidate forms
+  interface FormMeta { form: Form; all5: Uint8Array[]; pairsBuf: Uint8Array; bestFast: number; bestT: number; bestRaw: Uint8Array; }
   const formMetas: FormMeta[] = [];
   for (const form of forms) {
     const rowLen = w * form.bpp + 1;
     const all5 = precomputeAll5(form.samples, w, h, form.bpp);
-    let bestFast = Infinity;
+    let bestFast = Infinity, bestT = 0;
+    let bestRaw = all5[0];
     for (let t = 0; t < 5; t++) {
-      const sz = evalCand(form, all5[t], null, false);
-      if (sz < bestFast) bestFast = sz;
+      const sz = deflateSync(all5[t], { level: 6, memLevel: 8 }).length + form.chunkBytes;
+      if (sz < bestFast) { bestFast = sz; bestT = t; bestRaw = all5[t]; }
     }
-    const pairsBuf = buildAdaptiveFromAll5(all5, h, rowLen, 'pairs');
-    const szP = evalCand(form, pairsBuf, null, false);
-    if (szP < bestFast) bestFast = szP;
-    const minsumBuf = buildAdaptiveFromAll5(all5, h, rowLen, 'minsum');
-    const szM = evalCand(form, minsumBuf, null, false);
-    if (szM < bestFast) bestFast = szM;
-    formMetas.push({ form, all5, pairsBuf, bestFast });
+    const pairsBuf = buildAdaptiveFromAll5(all5, h, rowLen, form.bpp, 'pairs');
+    const szP = deflateSync(pairsBuf, { level: 6, memLevel: 8 }).length + form.chunkBytes;
+    if (szP < bestFast) { bestFast = szP; bestRaw = pairsBuf; }
+    const minsumBuf = buildAdaptiveFromAll5(all5, h, rowLen, form.bpp, 'minsum');
+    const szM = deflateSync(minsumBuf, { level: 6, memLevel: 8 }).length + form.chunkBytes;
+    if (szM < bestFast) { bestFast = szM; bestRaw = minsumBuf; }
+    formMetas.push({ form, all5, pairsBuf, bestFast, bestT, bestRaw });
   }
   formMetas.sort((a, b) => a.bestFast - b.bestFast);
 
-  // Phase 2: 6-State Viterbi + Transition Polish + Centered Single-Row L6 Post-Polish on winning form!
-  const topMeta = formMetas[0];
-  let vitCand: Candidate | null = null;
-  {
-    const { form, all5, pairsBuf } = topMeta;
+  // Phase 2: Window-matched 6-State L6 Viterbi + Transition Polish + All-5 Centered Post-Polish!
+  // On 1-bpp palette images with multiple orderings, test top 2 orderings through Viterbi (only ~150ms!)
+  const tryCount = (formMetas[0].form.colorType === 3 && formMetas.length > 1) ? Math.min(2, formMetas.length) : 1;
+  let winMeta = formMetas[0];
+  let r1Raw = winMeta.bestRaw;
+  let r1Hints: number[] | null = null;
+  let r1BestZ9 = Infinity;
+  let r1Z9Idat: Uint8Array | null = null;
+
+  for (let fi = 0; fi < tryCount; fi++) {
+    const fm = formMetas[fi];
+    const { form, all5, pairsBuf, bestT, bestRaw } = fm;
     const rowLen = w * form.bpp + 1;
-    const bestPreRaw = bestCand!.raw;
-    const zDef = deflateSync(bestPreRaw, { level: 6, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY }).length;
-    const zFil = deflateSync(bestPreRaw, { level: 6, memLevel: 8, strategy: zc.Z_FILTERED }).length;
+    const zDef = deflateSync(bestRaw, { level: 6, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY }).length;
+    const zFil = deflateSync(bestRaw, { level: 6, memLevel: 8, strategy: zc.Z_FILTERED }).length;
     const vStrat = zFil < zDef ? zc.Z_FILTERED : zc.Z_DEFAULT_STRATEGY;
 
-    // Use fast L4 brute as State 5 on 1-bpp grey AND Z_FILTERED photos (big win on i004, i006, i008!)
-    const useBrute = (form.bpp === 1 && form.colorType === 0) || vStrat === zc.Z_FILTERED;
+    // Window-matched stripH (8 on 1/3-bpp, 6 on 4-bpp -> fast & high coherence!)
+    const stripH = form.bpp === 4 ? 6 : 8;
+    const useBrute = form.colorType === 0 || vStrat === zc.Z_FILTERED;
     const state5 = useBrute
-      ? buildAdaptiveFromAll5(all5, h, rowLen, 'brute', vStrat)
+      ? buildAdaptiveFromAll5(all5, h, rowLen, form.bpp, 'brute', vStrat)
       : pairsBuf;
-    if (useBrute) evalCand(form, state5, null, true);
 
-    const v8 = viterbiFilter6(all5, state5, h, rowLen, 8, 40, vStrat);
-    evalCand(form, v8.raw, v8.hints, true);
-    const vPol = centeredPostPolish(all5, v8.raw, h, rowLen, vStrat);
-    const z1 = deflateSync(vPol, { level: 9, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY });
-    const z2 = deflateSync(vPol, { level: 9, memLevel: 8, strategy: zc.Z_FILTERED });
+    const vit = viterbiFilter6(all5, state5, h, rowLen, stripH, 40, vStrat);
+    const pol = centeredPostPolish(all5, vit.raw, h, rowLen, vStrat, 2);
+
+    const z1 = deflateSync(pol, { level: 9, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY });
+    const z2 = deflateSync(pol, { level: 9, memLevel: 8, strategy: zc.Z_FILTERED });
     const zb = z1.length <= z2.length ? z1 : z2;
-    vitCand = {
-      form,
-      raw: vPol,
-      hints: v8.hints,
-      z9Bytes: zb.length + form.chunkBytes,
-      z9Idat: new Uint8Array(zb.buffer, zb.byteOffset, zb.byteLength)
-    };
-    if (vitCand.z9Bytes < bestCand!.z9Bytes) bestCand = vitCand;
+    const zTotal = zb.length + form.chunkBytes;
+
+    const zv = deflateSync(vit.raw, { level: 9, memLevel: 8, strategy: vStrat });
+    const candRaw = zb.length <= zv.length * 1.02 ? pol : vit.raw;
+    const candIdat = zb.length <= zv.length ? zb : zv;
+    const candTotal = Math.min(zTotal, zv.length + form.chunkBytes);
+
+    if (candTotal < r1BestZ9) {
+      r1BestZ9 = candTotal;
+      winMeta = fm;
+      r1Raw = candRaw;
+      r1Hints = vit.hints;
+      r1Z9Idat = new Uint8Array(candIdat.buffer, candIdat.byteOffset, candIdat.byteLength);
+    }
   }
 
-  let win = bestCand!;
-  if (vitCand && vitCand !== win && vitCand.hints && vitCand.hints.length > 0 && vitCand.z9Bytes <= win.z9Bytes * 1.015) {
-    win = vitCand;
-  }
-  const rowLen = w * win.form.bpp + 1;
+  const { form, all5 } = winMeta;
+  const rowLen = w * form.bpp + 1;
+  const zDefR1 = deflateSync(r1Raw, { level: 9, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY });
+  const zFilR1 = deflateSync(r1Raw, { level: 9, memLevel: 8, strategy: zc.Z_FILTERED });
+  const preferLit = zFilR1.length < zDefR1.length;
+  const bestStrat = preferLit ? zc.Z_FILTERED : zc.Z_DEFAULT_STRATEGY;
+  const zR1Best = preferLit ? zFilR1 : zDefR1;
 
-  // Calibrated deterministic budget (~33s local -> safe under 60s 1-CPU Linux sandbox!)
-  const zop = zopfliDeflateZlib(win.raw, {
-    basin0Iters: win.form.bpp === 1 ? 9 : 6,
-    basin1Iters: win.form.bpp === 1 ? 4 : 5,
-    maxBlocks: 36,
+  let finalRaw = r1Raw;
+  let finalHints = r1Hints;
+  let bestIdat = new Uint8Array(zR1Best.buffer, zR1Best.byteOffset, zR1Best.byteLength);
+  if (r1Z9Idat && r1Z9Idat.length < bestIdat.length) bestIdat = r1Z9Idat;
+
+  // Phase 3: Ultra-fast Round-2 WASM Joint Filter on 1-bpp images (huge wins on i001/i005/i008, <1.2s total!)
+  if (form.bpp === 1) {
+    const blockModels = extractZlibBlockModels(r1Raw, r1Hints, bestStrat);
+    const isPal = form.colorType === 3;
+    const r2 = jointRowFilterReopt(
+      all5,
+      r1Raw,
+      h,
+      rowLen,
+      form.bpp,
+      blockModels,
+      isPal ? 8 : 6,
+      isPal ? 0 : 12,
+      !isPal
+    );
+    let diffRows = 0;
+    for (let y = 0; y < h; y++) if (r2.raw[y * rowLen] !== r1Raw[y * rowLen]) diffRows++;
+    if (diffRows >= 2) {
+      const zR2a = deflateSync(r2.raw, { level: 9, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY });
+      const zR2b = deflateSync(r2.raw, { level: 9, memLevel: 8, strategy: zc.Z_FILTERED });
+      const zR2Best = zR2a.length <= zR2b.length ? zR2a : zR2b;
+      if (zR2Best.length < bestIdat.length) {
+        bestIdat = new Uint8Array(zR2Best.buffer, zR2Best.byteOffset, zR2Best.byteLength);
+      }
+      if (zR2Best.length <= zR1Best.length || (isPal && zR2Best.length <= zR1Best.length * 1.02)) {
+        finalRaw = r2.raw;
+        finalHints = r2.hints.length <= 48 ? r2.hints : r1Hints;
+      }
+    }
+  }
+
+  // Phase 4: Calibrated Deep WASM Zopfli (~16-20s local Mac -> ~28-35s 1-CPU Linux, safe under 60s!)
+  const deep = zopfliDeflateWithModels(finalRaw, {
+    basin0Iters: form.bpp === 1 ? 10 : 7,
+    basin1Iters: form.bpp === 1 ? 5 : 6,
+    maxBlocks: 44,
     rowLen,
-    bpp: win.form.bpp,
-    btDepth: win.form.bpp === 1 ? 56 : 32,
-    hc3Chain: win.form.bpp === 1 ? 32 : 16,
-    phraseSteps: win.form.bpp === 1 ? 48 : 24,
-    hintOffsets: win.hints
+    bpp: form.bpp,
+    btDepth: form.bpp === 1 ? 72 : 36,
+    hc3Chain: form.bpp === 1 ? 32 : 16,
+    phraseSteps: form.bpp === 1 ? 48 : 24,
+    hintOffsets: finalHints,
+    allAltDC: false,
+    doPolish: true,
+    preferLiteralBasin: preferLit,
   });
-  const finalIdat = zop.length < win.z9Idat.length ? zop : win.z9Idat;
-  return buildPng(w, h, win.form.colorType, finalIdat, win.form.plte, win.form.trns);
+  if (deep.bytes.length < bestIdat.length) bestIdat = deep.bytes;
+
+  return buildPng(w, h, form.colorType, bestIdat, form.plte, form.trns);
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
