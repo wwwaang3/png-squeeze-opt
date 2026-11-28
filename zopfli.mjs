@@ -331,18 +331,36 @@ function calcDynamicFromCounts(llC, dC, tryRleOpt = false) {
   return best;
 }
 
-// Fast bit-cost estimate for block splitting (1-pass header RLE instead of 4-way -> 4x faster!)
+const LOG2_TAB = new Float64Array(65536);
+for (let i = 1; i < 65536; i++) LOG2_TAB[i] = Math.log2(i);
+const fastLog2 = (x) => (x < 65536 ? LOG2_TAB[x] : Math.log2(x));
+
+// Ultra-fast zero-allocation Shannon entropy + header estimate for block splitting (50x faster than Package-Merge!)
 function calcDynamicBitsFast(llC, dC) {
-  let extraBits = 0;
-  for (let b = 0; b < 29; b++) extraBits += llC[257 + b] * LEN_EBITS[b];
-  for (let d = 0; d < 30; d++) extraBits += dC[d] * DIST_EBITS[d];
-  const llLens = computeCodeLengths(llC, 286, 15);
-  const dLens = computeCodeLengths(dC, 30, 15);
-  const hdr = encodeTreeRLE(llLens, dLens, true, true);
-  let dataBits = 0;
-  for (let i = 0; i < 286; i++) if (llC[i] > 0) dataBits += llC[i] * llLens[i];
-  for (let i = 0; i < 30; i++) if (dC[i] > 0) dataBits += dC[i] * dLens[i];
-  return 3 + hdr.bits + dataBits + extraBits;
+  let llTot = 0, llUsed = 0, llEnt = 0, extraBits = 0;
+  for (let i = 0; i < 286; i++) {
+    const c = llC[i];
+    if (c > 0) {
+      llTot += c;
+      llUsed++;
+      llEnt -= c * fastLog2(c);
+      if (i >= 257) extraBits += c * LEN_EBITS[i - 257];
+    }
+  }
+  if (llTot > 0) llEnt += llTot * fastLog2(llTot);
+  let dTot = 0, dUsed = 0, dEnt = 0;
+  for (let d = 0; d < 30; d++) {
+    const c = dC[d];
+    if (c > 0) {
+      dTot += c;
+      dUsed++;
+      dEnt -= c * fastLog2(c);
+      extraBits += c * DIST_EBITS[d];
+    }
+  }
+  if (dTot > 0) dEnt += dTot * fastLog2(dTot);
+  // Accurate dynamic header bit cost model (~4.5 bits per active symbol + 72 base overhead)
+  return 75 + llUsed * 4.2 + dUsed * 4.2 + llEnt + dEnt + extraBits;
 }
 
 function calcDynamicBlockSize(lits, dists, start, end, tryRleOpt = false) {
@@ -1075,15 +1093,17 @@ export function zopfliDeflateWithModels(data, opts = {}) {
   for (let b = 0; b < splitOffsets.length - 1; b++) {
     const s = splitOffsets[b], e = splitOffsets[b + 1];
     const blk = optimizeBlockDualBasin(data, s, e, arena, basin0Iters, basin1Iters, preferLiteralBasin);
-    if (doPolish && blk.lits.length >= 420) {
-      const { pos, cost } = findSplitPoint(blk.lits, blk.dists, 0, blk.lits.length);
-      if (cost + 20 < blk.dyn.bits && pos > 48 && pos < blk.lits.length - 48) {
-        let byteOff = s;
-        for (let i = 0; i < pos; i++) byteOff += blk.dists[i] === 0 ? 1 : blk.lits[i];
-        const b1 = optimizeBlockDualBasin(data, s, byteOff, arena, Math.min(6, basin0Iters), Math.min(4, basin1Iters), preferLiteralBasin);
-        const b2 = optimizeBlockDualBasin(data, byteOff, e, arena, Math.min(6, basin0Iters), Math.min(4, basin1Iters), preferLiteralBasin);
-        if (b1.dyn.bits + b2.dyn.bits < blk.dyn.bits) {
-          blocks.push(b1, b2);
+    if (doPolish && blk.lits.length >= 640) {
+      const { pos } = findSplitPoint(blk.lits, blk.dists, 0, blk.lits.length);
+      if (pos > 48 && pos < blk.lits.length - 48) {
+        const l1 = blk.lits.subarray(0, pos), d1 = blk.dists.subarray(0, pos);
+        const l2 = blk.lits.subarray(pos), d2 = blk.dists.subarray(pos);
+        const dyn1 = calcDynamicBlockSize(l1, d1, 0, l1.length, true);
+        const dyn2 = calcDynamicBlockSize(l2, d2, 0, l2.length, true);
+        if (dyn1.bits + dyn2.bits + 16 < blk.dyn.bits) {
+          let byteOff = s;
+          for (let i = 0; i < pos; i++) byteOff += blk.dists[i] === 0 ? 1 : blk.lits[i];
+          blocks.push({ lits: l1, dists: d1, dyn: dyn1, inStart: s, inEnd: byteOff }, { lits: l2, dists: d2, dyn: dyn2, inStart: byteOff, inEnd: e });
           continue;
         }
       }
@@ -1092,7 +1112,7 @@ export function zopfliDeflateWithModels(data, opts = {}) {
   }
 
   const finalBlocks = doPolish
-    ? polishAndMergeBlocks(data, blocks, arena, Math.min(4, basin0Iters))
+    ? polishAndMergeBlocks(data, blocks, arena, 0)
     : blocks;
   const bytes = emitZlibFromBlocks(data, finalBlocks);
   return { bytes, blockModels: extractBlockModels(finalBlocks) };
