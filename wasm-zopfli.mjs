@@ -7,6 +7,7 @@
 //  2) rowFilterPass: Block-Cost-Aware Exact 1-Row DP Filter Re-Selection against live 32K sliding window!
 
 const I32 = 0x7f;
+const I64 = 0x7e;
 const F64 = 0x7c;
 const VOID = 0x40;
 
@@ -15,18 +16,21 @@ const OP = {
   br: 0x0c, br_if: 0x0d, ret: 0x0f,
   drop: 0x1a, select: 0x1b,
   lget: 0x20, lset: 0x21, ltee: 0x22,
-  i32_load: 0x28, f64_load: 0x2b, i32_load8_u: 0x2d, i32_load16_u: 0x2f,
+  i32_load: 0x28, i64_load: 0x29, f64_load: 0x2b, i32_load8_u: 0x2d, i32_load16_u: 0x2f,
   i32_store: 0x36, f64_store: 0x39, i32_store8: 0x3a, i32_store16: 0x3b,
   i32_const: 0x41, f64_const: 0x44,
   i32_eqz: 0x45, i32_eq: 0x46, i32_ne: 0x47,
   i32_lt_s: 0x48, i32_lt_u: 0x49, i32_gt_s: 0x4a, i32_gt_u: 0x4b,
   i32_le_s: 0x4c, i32_le_u: 0x4d, i32_ge_s: 0x4e, i32_ge_u: 0x4f,
+  i64_eqz: 0x50,
   f64_lt: 0x63, f64_gt: 0x64, f64_le: 0x65,
   i32_clz: 0x67, i32_ctz: 0x68,
   i32_add: 0x6a, i32_sub: 0x6b, i32_mul: 0x6c,
   i32_and: 0x71, i32_or: 0x72, i32_xor: 0x73,
   i32_shl: 0x74, i32_shr_s: 0x75, i32_shr_u: 0x76,
+  i64_ctz: 0x7a, i64_xor: 0x85,
   f64_add: 0xa0,
+  i32_wrap_i64: 0xa7,
 };
 
 function uleb(out, v) {
@@ -80,6 +84,7 @@ class CodeBuilder {
   mem(op, align, off = 0) { this.code.push(op); uleb(this.code, align); uleb(this.code, off); return this; }
   ld32(off = 0) { return this.mem(OP.i32_load, 2, off); }
   ld32u(off = 0) { return this.mem(OP.i32_load, 0, off); } // unaligned-safe i32.load
+  ld64u(off = 0) { return this.mem(OP.i64_load, 0, off); } // unaligned-safe i64.load
   ld16u(off = 0) { return this.mem(OP.i32_load16_u, 1, off); }
   ld8u(off = 0) { return this.mem(OP.i32_load8_u, 0, off); }
   ldf64(off = 0) { return this.mem(OP.f64_load, 3, off); }
@@ -127,23 +132,37 @@ function encStr(s) {
   return out;
 }
 
-// Fast 4-byte unaligned i32 match extension loop (with ctz byte-tail!)
-function emitFastMatchLoop(b, dataPtr, p1, p2, l, maxL, tmp) {
-  // 4-byte loop while l + 4 <= maxL
+// Fast 8-byte unaligned i64 + 4-byte i32 match extension loop (with ctz byte-tail!)
+function emitFastMatchLoop(b, dataPtr, p1, p2, l, maxL, tmp, tmp64) {
+  if (tmp64 !== undefined) {
+    // 8-byte loop while l + 8 <= maxL
+    b.block().loop();
+      b.get(l).i32c(8).op(OP.i32_add).get(maxL).op(OP.i32_gt_s).brIf(1);
+      b.get(dataPtr).get(p1).get(l).op(OP.i32_add).op(OP.i32_add).ld64u(0)
+        .get(dataPtr).get(p2).get(l).op(OP.i32_add).op(OP.i32_add).ld64u(0)
+        .op(OP.i64_xor).tee(tmp64).op(OP.i64_eqz).op(OP.i32_eqz);
+      b.if_();
+        b.get(l).get(tmp64).op(OP.i64_ctz).op(OP.i32_wrap_i64).i32c(3).op(OP.i32_shr_u).op(OP.i32_add).set(l);
+        b.br(2);
+      b.end();
+      b.get(l).i32c(8).op(OP.i32_add).set(l);
+      b.br(0);
+    b.end().end();
+  }
+  // 4-byte check (if 8-byte loop stopped because l + 8 > maxL)
   b.block().loop();
     b.get(l).i32c(4).op(OP.i32_add).get(maxL).op(OP.i32_gt_s).brIf(1);
     b.get(dataPtr).get(p1).get(l).op(OP.i32_add).op(OP.i32_add).ld32u(0)
       .get(dataPtr).get(p2).get(l).op(OP.i32_add).op(OP.i32_add).ld32u(0)
       .op(OP.i32_xor).tee(tmp);
     b.if_();
-      // Mismatch within these 4 bytes: ctz(xor) >> 3 gives exact matching bytes 0..3!
       b.get(l).get(tmp).op(OP.i32_ctz).i32c(3).op(OP.i32_shr_u).op(OP.i32_add).set(l);
       b.br(2);
     b.end();
     b.get(l).i32c(4).op(OP.i32_add).set(l);
     b.br(0);
   b.end().end();
-  // Tail bytes (at most 3 bytes if loop exited because l + 4 > maxL)
+  // Tail bytes (at most 3 bytes)
   b.block().loop();
     b.get(l).get(maxL).op(OP.i32_ge_s).brIf(1);
     b.get(dataPtr).get(p1).get(l).op(OP.i32_add).op(OP.i32_add).ld8u(0)
@@ -443,7 +462,7 @@ function buildGraphFunc() {
   const h3 = b.loc(I32), h4 = b.loc(I32), cur = b.loc(I32), ptr0 = b.loc(I32), ptr1 = b.loc(I32);
   const len0 = b.loc(I32), len1 = b.loc(I32), depth = b.loc(I32), cs = b.loc(I32);
   const k = b.loc(I32), segDS = b.loc(I32), ds = b.loc(I32), mask = b.loc(I32), al = b.loc(I32);
-  const bit = b.loc(I32), recLenArg = b.loc(I32), recDistArg = b.loc(I32), tmp = b.loc(I32);
+  const bit = b.loc(I32), recLenArg = b.loc(I32), recDistArg = b.loc(I32), tmp = b.loc(I32), tmp64 = b.loc(I64);
 
   const emitRecordMatch = () => {
     b.get(recDistArg).ld8u(MEM.DIST_SYM).set(ds);
@@ -653,7 +672,7 @@ function buildGraphFunc() {
             b.get(s1).get(sm).get(s1).get(sm).op(OP.i32_lt_s).op(OP.select).set(j);
             b.get(j).get(maxL).get(j).get(maxL).op(OP.i32_lt_s).op(OP.select).set(l);
           b.end();
-          emitFastMatchLoop(b, dataPtr, mp, pos, l, maxL, tmp);
+          emitFastMatchLoop(b, dataPtr, mp, pos, l, maxL, tmp, tmp64);
           b.get(l).set(recLenArg);
           b.get(d).set(recDistArg);
           emitRecordMatch();
@@ -683,7 +702,7 @@ function buildGraphFunc() {
             .get(dataPtr).get(candStart).op(OP.i32_add).ld8u(0).get(b0).op(OP.i32_eq).op(OP.i32_and)
             .get(same1Ptr).get(candStart).i32c(1).op(OP.i32_shl).op(OP.i32_add).ld16u(0).get(s1).op(OP.i32_ge_s).op(OP.i32_and).if_();
             b.get(s1).set(l);
-            emitFastMatchLoop(b, dataPtr, candStart, pos, l, maxL, tmp);
+            emitFastMatchLoop(b, dataPtr, candStart, pos, l, maxL, tmp, tmp64);
             b.get(l).get(s1).op(OP.i32_gt_s).if_();
               b.get(l).set(recLenArg);
               b.get(pos).get(candStart).op(OP.i32_sub).set(recDistArg);
@@ -725,7 +744,7 @@ function buildGraphFunc() {
                   .get(tmp).ld8u(3).get(dataPtr).get(pos).op(OP.i32_add).ld8u(3).op(OP.i32_eq).op(OP.i32_or).op(OP.i32_and)
                 .get(sameBppPtr).get(candStart).i32c(1).op(OP.i32_shl).op(OP.i32_add).ld16u(0).get(sb).op(OP.i32_ge_s).op(OP.i32_and).if_();
                   b.get(runSpan).set(l);
-                  emitFastMatchLoop(b, dataPtr, candStart, pos, l, maxL, tmp);
+                  emitFastMatchLoop(b, dataPtr, candStart, pos, l, maxL, tmp, tmp64);
                   b.get(l).get(runSpan).op(OP.i32_ge_s).if_();
                     b.get(l).set(recLenArg);
                     b.get(pos).get(candStart).op(OP.i32_sub).set(recDistArg);
@@ -763,7 +782,7 @@ function buildGraphFunc() {
             .get(tmp).ld8u(1).get(b1).op(OP.i32_eq).op(OP.i32_and)
             .get(tmp).ld8u(2).get(b2).op(OP.i32_eq).op(OP.i32_and).if_();
             b.i32c(3).set(l);
-            emitFastMatchLoop(b, dataPtr, p, pos, l, maxL, tmp);
+            emitFastMatchLoop(b, dataPtr, p, pos, l, maxL, tmp, tmp64);
             b.get(l).set(recLenArg);
             b.get(d).set(recDistArg);
             emitRecordMatch();
@@ -811,7 +830,7 @@ function buildGraphFunc() {
               b.get(j).get(maxL).get(j).get(maxL).op(OP.i32_lt_s).op(OP.select).set(l);
             b.end();
           b.end();
-          emitFastMatchLoop(b, dataPtr, cur, pos, l, maxL, tmp);
+          emitFastMatchLoop(b, dataPtr, cur, pos, l, maxL, tmp, tmp64);
 
           b.get(l).i32c(4).op(OP.i32_ge_s).if_();
             b.get(l).set(recLenArg);

@@ -618,7 +618,7 @@ function optimizeBlockDualBasin(data, inStart, inEnd, arena, basin0Iters, basin1
   };
 
   const totalPrimary = Math.max(basin0Iters, basin1Iters);
-  const probeN = Math.min(2, Math.max(1, basin1Iters));
+  const probeN = 1;
   const p0 = probeBasin(0, probeN, probeLit0, probeDist0);
   const p1 = basin1Iters > 0 ? probeBasin(1, probeN, probeLit1, probeDist1) : { bestBits: Infinity, bestDyn: null };
 
@@ -670,6 +670,18 @@ function optimizeBlockDualBasin(data, inStart, inEnd, arena, basin0Iters, basin1
       const alpha = stagnant >= 2 ? 0.5 : 0.65;
       for (let i = 0; i < 286; i++) optLitCost[i] = alpha * optLitCost[i] + (1 - alpha) * optPrevLit[i];
       for (let i = 0; i < 30; i++) optDistCost[i] = alpha * optDistCost[i] + (1 - alpha) * optPrevDist[i];
+      if (bestDyn) {
+        const homo = Math.min(0.42, ((iter + 1) / numIters) * 0.42);
+        const keep = 1 - homo;
+        for (let i = 0; i < 286; i++) {
+          const bl = bestDyn.llLens[i] > 0 ? bestDyn.llLens[i] : 15.5;
+          optLitCost[i] = keep * optLitCost[i] + homo * bl;
+        }
+        for (let i = 0; i < 30; i++) {
+          const bd = bestDyn.dLens[i] > 0 ? bestDyn.dLens[i] : 15.5;
+          optDistCost[i] = keep * optDistCost[i] + homo * bd;
+        }
+      }
       if (stagnant >= 2 && iter + 3 < numIters) {
         for (let i = 0; i < 286; i++) {
           rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
@@ -1096,8 +1108,10 @@ export function zopfliDeflateWithModels(data, opts = {}) {
   const { probes, strideDSymMask } = buildProbeList(rowLen, bpp);
 
   const maxEdges = bpp === 1
-    ? Math.max(262144, Math.floor(N * 4.5))
-    : Math.max(262144, Math.floor(N * 3.1));
+    ? Math.max(262144, Math.floor(N * 6.5))
+    : bpp === 3
+      ? Math.max(262144, Math.floor(N * 3.8))
+      : Math.max(262144, Math.floor(N * 3.25));
   const arena = allocateImageArena(N, maxEdges);
   // Keep ALL 2D row-stride distance symbols + short distances (dSym 0..9) -> 3x faster & equal/better!
   const altMaskFilter = allAltDC ? 0x3fffffff : (strideDSymMask | 0x3ff);
@@ -1140,7 +1154,7 @@ export function zopfliDeflateWithModels(data, opts = {}) {
   }
 
   const finalBlocks = doPolish
-    ? polishAndMergeBlocks(data, blocks, arena, 0)
+    ? polishAndMergeBlocks(data, blocks, arena, N < 1800000 ? 2 : 0)
     : blocks;
   // Final-pass 0-Delta Kraft-RLE Huffman code-length polish (<80ms total, strictly non-increasing bits!)
   for (let b = 0; b < finalBlocks.length; b++) {
