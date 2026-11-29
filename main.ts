@@ -1401,6 +1401,36 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     if (opaque) {
       if (freqSorted.length >= 3 && freqSorted.length <= 128) {
         db4Candidate = buildOverlappedDb4Form(freqSamples, freqSorted, w, h);
+        if (db4Candidate) {
+          const f0 = forms[0];
+          const rl0 = w + 1;
+          const a0 = precomputeAll5(f0.samples, w, h, 1);
+          const stdFast = Math.min(
+            deflateSync(a0[0], { level: 4, memLevel: 5 }).length,
+            deflateSync(a0[1], { level: 4, memLevel: 5 }).length,
+            deflateSync(a0[2], { level: 4, memLevel: 5 }).length
+          ) + f0.chunkBytes;
+          if (db4Candidate.totalZ9 + 250 < stdFast) {
+            forms.length = 0;
+            let bestDb4Idat = db4Candidate.z9Idat;
+            const deepDb4 = zopfliDeflateWithModels(db4Candidate.raw, {
+              basin0Iters: 8,
+              basin1Iters: 2,
+              maxBlocks: 32,
+              rowLen: rl0,
+              bpp: 1,
+              btDepth: 28,
+              hc3Chain: 4,
+              phraseSteps: 20,
+              hintOffsets: db4Candidate.hints,
+              allAltDC: false,
+              doPolish: true,
+              preferLiteralBasin: false,
+            });
+            if (deepDb4.bytes.length < bestDb4Idat.length) bestDb4Idat = deepDb4.bytes;
+            return buildPng(w, h, 3, bestDb4Idat, db4Candidate.plte, null);
+          }
+        }
       }
       const lumaSorted = entries.slice().sort((a, b) => {
         const la = ((a[0] >>> 24) & 0xff) * 299 + ((a[0] >>> 16) & 0xff) * 587 + ((a[0] >>> 8) & 0xff) * 114;
@@ -1499,11 +1529,11 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     let bestFast = Infinity, bestT = 0;
     let bestRaw = all5[0];
     for (let t = 0; t < 5; t++) {
-      const sz = deflateSync(all5[t], { level: 5, memLevel: 5 }).length + form.chunkBytes;
+      const sz = deflateSync(all5[t], { level: 4, memLevel: 5 }).length + form.chunkBytes;
       if (sz < bestFast) { bestFast = sz; bestT = t; bestRaw = all5[t]; }
     }
     const pairsBuf = buildAdaptiveFromAll5(all5, h, rowLen, form.bpp, 'pairs');
-    const szP = deflateSync(pairsBuf, { level: 5, memLevel: 5 }).length + form.chunkBytes;
+    const szP = deflateSync(pairsBuf, { level: 4, memLevel: 5 }).length + form.chunkBytes;
     if (szP < bestFast) { bestFast = szP; bestRaw = pairsBuf; }
     formMetas.push({ form, all5, pairsBuf, bestFast, bestT, bestRaw });
   }
@@ -1600,7 +1630,7 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
 
     let hasF3 = false;
     for (let y = 0; y < h; y++) if (bestVit.raw[y * rowLen] === 3) { hasF3 = true; break; }
-    if (form.bpp === 4) {
+    if (form.bpp === 4 && vitLen >= 75000) {
       r1Raw = bestVit.raw;
     } else {
       const pol = centeredPostPolish(
@@ -1611,7 +1641,7 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
         vStrat,
         form.bpp === 3 ? 2 : 1,
         !hasF3,
-        4
+        vitLen < 65000 ? 5 : 4
       );
       const polLen = evalFast(pol, vStrat).length;
       r1Raw = polLen <= vitLen * 1.01 ? pol : bestVit.raw;
@@ -1621,8 +1651,8 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
 
   const { form, all5 } = winMeta;
   const rowLen = w * form.bpp + 1;
-  const zDefR1 = deflateSync(r1Raw, { level: 9, memLevel: 8, strategy: zc.Z_DEFAULT_STRATEGY });
-  const zFilR1 = deflateSync(r1Raw, { level: 9, memLevel: 8, strategy: zc.Z_FILTERED });
+  const zDefR1 = deflateSync(r1Raw, { level: 6, memLevel: 6, strategy: zc.Z_DEFAULT_STRATEGY });
+  const zFilR1 = deflateSync(r1Raw, { level: 6, memLevel: 6, strategy: zc.Z_FILTERED });
   const preferLit = zFilR1.length < zDefR1.length;
   const bestStrat = preferLit ? zc.Z_FILTERED : zc.Z_DEFAULT_STRATEGY;
   const zR1Best = preferLit ? zFilR1 : zDefR1;
@@ -1668,15 +1698,18 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
   formMetas.length = 0;
 
   // Phase 4: Calibrated WASM Zopfli + 0-Delta Kraft-RLE (~10.5s local -> ~42s Linux 1-CPU, ~18s final-round margin!)
+  const szFast = bestIdat.length;
+  const isSmall = szFast < 70000;
+  const isMed = !isSmall && szFast < 105000;
   const deep = zopfliDeflateWithModels(finalRaw, {
-    basin0Iters: form.bpp === 1 ? 6 : (form.bpp === 3 ? 4 : 3),
-    basin1Iters: form.bpp === 1 ? 2 : (form.bpp === 3 ? 2 : 1),
-    maxBlocks: 32,
+    basin0Iters: isSmall ? (form.bpp === 1 ? 8 : 6) : (isMed ? (form.bpp === 1 ? 6 : 4) : 4),
+    basin1Iters: isSmall ? (form.bpp === 1 ? 3 : 3) : 2,
+    maxBlocks: isSmall ? 40 : 32,
     rowLen,
     bpp: form.bpp,
-    btDepth: form.bpp === 1 ? 24 : (form.bpp === 3 ? 16 : 12),
-    hc3Chain: form.bpp === 4 ? 3 : 4,
-    phraseSteps: form.bpp === 1 ? 16 : (form.bpp === 3 ? 10 : 8),
+    btDepth: isSmall ? (form.bpp === 1 ? 40 : 24) : (isMed ? (form.bpp === 1 ? 24 : 16) : 16),
+    hc3Chain: isSmall ? 5 : 4,
+    phraseSteps: isSmall ? (form.bpp === 1 ? 28 : 16) : (form.bpp === 1 ? 16 : 10),
     hintOffsets: finalHints,
     allAltDC: false,
     doPolish: true,

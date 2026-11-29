@@ -563,14 +563,18 @@ const optBestLit = new Float64Array(286);
 const optBestDist = new Float64Array(30);
 const optRawCnt = new Uint32Array(256);
 
+const probeLit0 = new Float64Array(286);
+const probeDist0 = new Float64Array(30);
+const probeLit1 = new Float64Array(286);
+const probeDist1 = new Float64Array(30);
+
 function optimizeBlockDualBasin(data, inStart, inEnd, arena, basin0Iters, basin1Iters, preferLiteralBasin = false) {
   let globalBestLits = null;
   let globalBestDists = null;
   let globalBestDyn = null;
   let globalBestBits = Infinity;
 
-  const runBasin = (basinId, numIters, isSecondary) => {
-    if (numIters <= 0) return;
+  const initBasinCosts = (basinId) => {
     if (basinId === 0) {
       for (let i = 0; i < 286; i++) optLitCost[i] = FIXED_LIT_LENS[i];
       for (let i = 0; i < 30; i++) optDistCost[i] = 5;
@@ -586,15 +590,54 @@ function optimizeBlockDualBasin(data, inStart, inEnd, arena, basin0Iters, basin1
       for (let i = 257; i < 286; i++) optLitCost[i] = 9.0;
       for (let i = 0; i < 30; i++) optDistCost[i] = 6.5;
     }
+  };
 
+  // Adaptive per-block basin race: probe BOTH basins briefly, then pour ALL remaining iters into the true winning basin for THIS block!
+  const probeBasin = (basinId, probes, saveLit, saveDist) => {
+    initBasinCosts(basinId);
     let bestBits = Infinity;
     let bestDyn = null;
+    for (let iter = 0; iter < probes; iter++) {
+      const res = runDP(inStart, inEnd, arena, optLitCost, optDistCost, false);
+      const dyn = calcDynamicFromCounts(res.llCounts, res.dCounts, false);
+      if (dyn.bits < bestBits) {
+        bestBits = dyn.bits;
+        bestDyn = dyn;
+        if (dyn.bits < globalBestBits) {
+          globalBestBits = dyn.bits;
+          globalBestLits = res.litsView.slice();
+          globalBestDists = res.distsView.slice();
+          globalBestDyn = dyn;
+        }
+      }
+      initCostsFromCounts(res.llCounts, res.dCounts, optLitCost, optDistCost);
+    }
+    saveLit.set(optLitCost);
+    saveDist.set(optDistCost);
+    return { bestBits, bestDyn };
+  };
+
+  const totalPrimary = Math.max(basin0Iters, basin1Iters);
+  const probeN = Math.min(2, Math.max(1, basin1Iters));
+  const p0 = probeBasin(0, probeN, probeLit0, probeDist0);
+  const p1 = basin1Iters > 0 ? probeBasin(1, probeN, probeLit1, probeDist1) : { bestBits: Infinity, bestDyn: null };
+
+  const winId = p1.bestBits < p0.bestBits ? 1 : (p0.bestBits < p1.bestBits ? 0 : (preferLiteralBasin ? 1 : 0));
+  const remIters = Math.max(2, totalPrimary - probeN);
+
+  const finishBasin = (basinId, startLit, startDist, startBestBits, startBestDyn, numIters) => {
+    optLitCost.set(startLit);
+    optDistCost.set(startDist);
+    optBestLit.set(startLit);
+    optBestDist.set(startDist);
+    let bestBits = startBestBits;
+    let bestDyn = startBestDyn;
     let rng = (0x9e3779b9 ^ inStart ^ (inEnd << 7) ^ (basinId * 0x517cc1b7)) >>> 0;
     let stagnant = 0;
 
     for (let iter = 0; iter < numIters; iter++) {
       const res = runDP(inStart, inEnd, arena, optLitCost, optDistCost, false);
-      const dyn = calcDynamicFromCounts(res.llCounts, res.dCounts, iter >= numIters - 3);
+      const dyn = calcDynamicFromCounts(res.llCounts, res.dCounts, iter >= numIters - 2);
       if (dyn.bits < bestBits) {
         bestBits = dyn.bits;
         bestDyn = dyn;
@@ -610,10 +653,7 @@ function optimizeBlockDualBasin(data, inStart, inEnd, arena, basin0Iters, basin1
       } else {
         stagnant++;
       }
-
-      if (isSecondary && iter === 2 && bestBits > globalBestBits * 1.02) break;
       if (iter + 1 >= numIters) break;
-
       if (iter === numIters - 3 && bestDyn) {
         for (let i = 0; i < 286; i++) optLitCost[i] = bestDyn.llLens[i] > 0 ? bestDyn.llLens[i] : 16;
         for (let i = 0; i < 30; i++) optDistCost[i] = bestDyn.dLens[i] > 0 ? bestDyn.dLens[i] : 16;
@@ -624,41 +664,29 @@ function optimizeBlockDualBasin(data, inStart, inEnd, arena, basin0Iters, basin1
         for (let i = 0; i < 30; i++) optDistCost[i] = 0.5 * optBestDist[i] + 0.5 * (bestDyn.dLens[i] > 0 ? bestDyn.dLens[i] : 16);
         continue;
       }
-
       optPrevLit.set(optLitCost);
       optPrevDist.set(optDistCost);
       initCostsFromCounts(res.llCounts, res.dCounts, optLitCost, optDistCost);
-
-      if (iter >= 2) {
-        const alpha = stagnant >= 2 ? 0.5 : 0.65;
-        for (let i = 0; i < 286; i++) optLitCost[i] = alpha * optLitCost[i] + (1 - alpha) * optPrevLit[i];
-        for (let i = 0; i < 30; i++) optDistCost[i] = alpha * optDistCost[i] + (1 - alpha) * optPrevDist[i];
-      }
+      const alpha = stagnant >= 2 ? 0.5 : 0.65;
+      for (let i = 0; i < 286; i++) optLitCost[i] = alpha * optLitCost[i] + (1 - alpha) * optPrevLit[i];
+      for (let i = 0; i < 30; i++) optDistCost[i] = alpha * optDistCost[i] + (1 - alpha) * optPrevDist[i];
       if (stagnant >= 2 && iter + 3 < numIters) {
         for (let i = 0; i < 286; i++) {
           rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
-          if ((rng & 3) === 0) {
-            const factor = 0.88 + ((rng >>> 8) & 255) * (0.24 / 255);
-            optLitCost[i] = Math.max(1, optBestLit[i] * factor);
-          }
+          if ((rng & 3) === 0) optLitCost[i] = Math.max(1, optBestLit[i] * (0.88 + ((rng >>> 8) & 255) * (0.24 / 255)));
         }
         for (let i = 0; i < 30; i++) {
           rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
-          if ((rng & 3) === 0) {
-            const factor = 0.88 + ((rng >>> 8) & 255) * (0.24 / 255);
-            optDistCost[i] = Math.max(1, optBestDist[i] * factor);
-          }
+          if ((rng & 3) === 0) optDistCost[i] = Math.max(1, optBestDist[i] * (0.88 + ((rng >>> 8) & 255) * (0.24 / 255)));
         }
       }
     }
   };
 
-  if (preferLiteralBasin) {
-    runBasin(1, Math.max(basin0Iters, basin1Iters), false);
-    runBasin(0, Math.min(basin0Iters, basin1Iters), true);
+  if (winId === 0) {
+    finishBasin(0, probeLit0, probeDist0, p0.bestBits, p0.bestDyn, remIters);
   } else {
-    runBasin(0, basin0Iters, false);
-    runBasin(1, basin1Iters, true);
+    finishBasin(1, probeLit1, probeDist1, p1.bestBits, p1.bestDyn, remIters);
   }
 
   return { lits: globalBestLits, dists: globalBestDists, dyn: globalBestDyn, inStart, inEnd };
