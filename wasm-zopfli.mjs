@@ -314,15 +314,10 @@ function buildBackwardDPFunc() {
             b.end();
           b.end();
         b.else_();
-          b.get(tag).i32c(0x4000).op(OP.i32_and).if_();
-            b.i32c(3).set(segLo);
-            b.get(tag).i32c(0x3fff).op(OP.i32_and).set(al);
-          b.else_();
-            b.get(prevHi).i32c(1).op(OP.i32_add).set(segLo);
-            b.get(tag).tee(al).set(prevHi);
-          b.end();
+          b.get(prevHi).i32c(1).op(OP.i32_add).set(segLo);
+          b.get(tag).set(prevHi);
           b.get(segLo).get(maxRem).op(OP.i32_le_s).if_();
-            b.get(al).get(maxRem).get(al).get(maxRem).op(OP.i32_lt_s).op(OP.select).set(segHi);
+            b.get(tag).get(maxRem).get(tag).get(maxRem).op(OP.i32_lt_s).op(OP.select).set(segHi);
             b.get(dist).ld8u(MEM.DIST_SYM).i32c(2).op(OP.i32_shl).ld32(MEM.DIST_SYM_COST).set(dc);
             b.get(segLo).ld8u(MEM.LEN_BUCKET).set(bStart);
             b.get(segHi).ld8u(MEM.LEN_BUCKET).set(bEnd);
@@ -948,12 +943,11 @@ function buildGraphFunc() {
             b.get(mask).get(mask).i32c(1).op(OP.i32_sub).op(OP.i32_and).set(mask);
             b.get(ds).i32c(1).op(OP.i32_shl).ld16u(MEM.REC_ALTLEN).tee(al);
             b.i32c(3).op(OP.i32_ge_s).if_();
-              b.get(bpp).i32c(1).op(OP.i32_gt_s).get(ds).i32c(3).op(OP.i32_le_s).op(OP.i32_and).if_();
-                // bpp>1 0-extra-bit distances (d=1..4): NEVER prune by sublen>8, emit full [3..al] RMQ range (0x4000)!
-                b.get(al).i32c(1).op(OP.i32_shl).ld16u(MEM.REC_SUBLEN).ld8u(MEM.DIST_SYM).get(ds).op(OP.i32_ne)
-                  .i32c(3 * 2).ld16u(MEM.REC_SUBLEN).ld8u(MEM.DIST_SYM).get(ds).op(OP.i32_ne).op(OP.i32_or).if_();
+              b.get(bpp).i32c(1).op(OP.i32_gt_s).get(ds).get(bpp).i32c(1).op(OP.i32_sub).op(OP.i32_eq).op(OP.i32_and).if_();
+                // bpp>1 pixel-stride distance (d=bpp, i.e. ds=bpp-1): NEVER prune by sublen>8; fast O(1) point-edge 0x8000!
+                b.get(al).i32c(1).op(OP.i32_shl).ld16u(MEM.REC_SUBLEN).ld8u(MEM.DIST_SYM).get(ds).op(OP.i32_ne).if_();
                   b.get(edgesPtr).get(eLen).i32c(2).op(OP.i32_shl).op(OP.i32_add)
-                    .get(al).i32c(0x4000).op(OP.i32_or).i32c(16).op(OP.i32_shl)
+                    .get(al).i32c(0x8000).op(OP.i32_or).i32c(16).op(OP.i32_shl)
                     .get(ds).i32c(1).op(OP.i32_shl).ld16u(MEM.REC_ALTDIST).op(OP.i32_or).st32(0);
                   b.get(eLen).i32c(1).op(OP.i32_add).set(eLen);
                 b.end();
