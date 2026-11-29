@@ -1732,14 +1732,14 @@ function buildK7SuperstringForm(
     for (let y = 0; y < h; y++) {
       filterRowBuf(rft[y], idx, y * w, y > 0 ? idx : null, (y - 1) * w, w, 1, raw, y * rl);
     }
-    const z9 = deflateSync(raw, { level: 9, memLevel: 8 });
+    const z5 = deflateSync(raw, { level: 5, memLevel: 5 });
     const plteBytes = plteCids.length * 3;
     return {
-      score: z9.length + 12 + Math.round(plteBytes * 1.45),
-      totalZ9: z9.length + 12 + plteBytes,
+      score: z5.length + 12 + Math.round(plteBytes * 1.45),
+      totalZ9: z5.length + 12 + plteBytes,
       plteCids,
       raw,
-      z9Idat: new Uint8Array(z9.buffer, z9.byteOffset, z9.byteLength),
+      z9Idat: new Uint8Array(z5.buffer, z5.byteOffset, z5.byteLength),
     };
   };
 
@@ -1748,7 +1748,7 @@ function buildK7SuperstringForm(
     const secOptions: [number, number][][] = [[]];
     if (secPool.length >= 1) secOptions.push(secPool.slice(0, 1));
     if (secPool.length >= 2) secOptions.push(secPool.slice(0, 2));
-    const mcs = nf > 1 ? [1, 3] : [1];
+    const mcs = nf > 1 ? [1, 2, 3] : [1];
     for (const sp of secOptions) {
       for (const mc of mcs) {
         const r = evalK7(fgs, sp, mc);
@@ -1757,6 +1757,9 @@ function buildK7SuperstringForm(
     }
   }
   if (!bestOut) return null;
+  const z9Win = deflateSync(bestOut.raw, { level: 9, memLevel: 8 });
+  bestOut.z9Idat = new Uint8Array(z9Win.buffer, z9Win.byteOffset, z9Win.byteLength);
+  bestOut.totalZ9 = z9Win.length + 12 + bestOut.plteCids.length * 3;
 
   const plte = new Uint8Array(bestOut.plteCids.length * 3);
   for (let i = 0; i < bestOut.plteCids.length; i++) {
@@ -2082,9 +2085,9 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
         h,
         rowLen,
         vStrat,
-        form.bpp === 3 ? 2 : 1,
+        1,
         !hasF3,
-        vitLen < 65000 ? 5 : 4
+        4
       );
       const polLen = evalFast(pol, vStrat).length;
       r1Raw = polLen < vitLen ? pol : bestVit.raw;
@@ -2140,21 +2143,22 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
   forms.length = 0;
   formMetas.length = 0;
 
-  // Phase 4: Calibrated WASM Zopfli + Homotopy Huffman + 0-Delta Kraft-RLE (~11.5s local -> ~49s Linux 1-CPU)
+  // Phase 4: Calibrated WASM SIMD128+u32 Zopfli + Homotopy Huffman + 0-Delta Kraft-RLE (~11.8s local -> ~49s Linux 1-CPU)
   const szFast = bestIdat.length;
   const isSmall = szFast < 70000;
   const isMed = !isSmall && szFast < 105000;
   const isF0Small = isSmall && form.bpp === 4 && !preferLit;
   const isRgbSmall = isSmall && form.bpp === 3;
+  const isGreySmall = isSmall && form.bpp === 1;
   const deep = zopfliDeflateWithModels(finalRaw, {
-    basin0Iters: isF0Small ? 8 : (isRgbSmall ? 7 : (isSmall ? 8 : (isMed ? (form.bpp === 1 ? 7 : 4) : 4))),
+    basin0Iters: isF0Small ? 8 : (isGreySmall ? 11 : (isRgbSmall ? 7 : (isMed ? (form.bpp === 1 ? 7 : 4) : 4))),
     basin1Iters: (isSmall || (isMed && form.bpp === 1)) ? 3 : 2,
-    maxBlocks: isSmall ? 40 : 32,
+    maxBlocks: isSmall ? 44 : 32,
     rowLen,
     bpp: form.bpp,
-    btDepth: isF0Small ? 84 : (isRgbSmall ? 48 : (isSmall ? 36 : (isMed ? (form.bpp === 1 ? 36 : 16) : 14))),
-    hc3Chain: isF0Small ? 10 : (isRgbSmall ? 8 : (isSmall ? 6 : (isMed && form.bpp === 1 ? 6 : 4))),
-    phraseSteps: isF0Small ? 30 : (isRgbSmall ? 24 : (isSmall ? 24 : (isMed && form.bpp === 1 ? 24 : 10))),
+    btDepth: isF0Small ? 76 : (isGreySmall ? 64 : (isRgbSmall ? 48 : (isMed ? (form.bpp === 1 ? 36 : 16) : 14))),
+    hc3Chain: isF0Small ? 10 : (isGreySmall ? 12 : (isRgbSmall ? 8 : (isMed && form.bpp === 1 ? 6 : 4))),
+    phraseSteps: isF0Small ? 28 : (isGreySmall ? 32 : (isRgbSmall ? 24 : (isMed && form.bpp === 1 ? 24 : 10))),
     hintOffsets: finalHints,
     allAltDC: form.bpp === 1 && (isSmall || isMed),
     doPolish: true,

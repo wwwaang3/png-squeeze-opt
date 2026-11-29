@@ -1110,8 +1110,8 @@ export function zopfliDeflateWithModels(data, opts = {}) {
   const maxEdges = bpp === 1
     ? Math.max(262144, Math.floor(N * 6.5))
     : bpp === 3
-      ? Math.max(262144, Math.floor(N * 3.8))
-      : Math.max(262144, Math.floor(N * 3.25));
+      ? Math.max(262144, Math.floor(N * 4.5))
+      : Math.max(262144, Math.floor(N * 4.0));
   const arena = allocateImageArena(N, maxEdges);
   // Keep ALL 2D row-stride distance symbols + short distances (dSym 0..9) -> 3x faster & equal/better!
   const altMaskFilter = allAltDC ? 0x3fffffff : (strideDSymMask | 0x3ff);

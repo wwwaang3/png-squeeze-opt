@@ -8,6 +8,7 @@
 
 const I32 = 0x7f;
 const I64 = 0x7e;
+const F32 = 0x7d;
 const F64 = 0x7c;
 const VOID = 0x40;
 
@@ -16,19 +17,21 @@ const OP = {
   br: 0x0c, br_if: 0x0d, ret: 0x0f,
   drop: 0x1a, select: 0x1b,
   lget: 0x20, lset: 0x21, ltee: 0x22,
-  i32_load: 0x28, i64_load: 0x29, f64_load: 0x2b, i32_load8_u: 0x2d, i32_load16_u: 0x2f,
-  i32_store: 0x36, f64_store: 0x39, i32_store8: 0x3a, i32_store16: 0x3b,
-  i32_const: 0x41, f64_const: 0x44,
+  i32_load: 0x28, i64_load: 0x29, f32_load: 0x2a, f64_load: 0x2b, i32_load8_u: 0x2d, i32_load16_u: 0x2f,
+  i32_store: 0x36, f32_store: 0x38, f64_store: 0x39, i32_store8: 0x3a, i32_store16: 0x3b,
+  i32_const: 0x41, f32_const: 0x43, f64_const: 0x44,
   i32_eqz: 0x45, i32_eq: 0x46, i32_ne: 0x47,
   i32_lt_s: 0x48, i32_lt_u: 0x49, i32_gt_s: 0x4a, i32_gt_u: 0x4b,
   i32_le_s: 0x4c, i32_le_u: 0x4d, i32_ge_s: 0x4e, i32_ge_u: 0x4f,
   i64_eqz: 0x50,
+  f32_lt: 0x5d, f32_gt: 0x5e, f32_le: 0x5f,
   f64_lt: 0x63, f64_gt: 0x64, f64_le: 0x65,
   i32_clz: 0x67, i32_ctz: 0x68,
   i32_add: 0x6a, i32_sub: 0x6b, i32_mul: 0x6c,
   i32_and: 0x71, i32_or: 0x72, i32_xor: 0x73,
   i32_shl: 0x74, i32_shr_s: 0x75, i32_shr_u: 0x76,
   i64_ctz: 0x7a, i64_xor: 0x85,
+  f32_add: 0x92,
   f64_add: 0xa0,
   i32_wrap_i64: 0xa7,
 };
@@ -56,6 +59,8 @@ function sleb(out, v) {
   }
 }
 
+const f32Tmp = new Float32Array(1);
+const f32Bytes = new Uint8Array(f32Tmp.buffer);
 const f64Tmp = new Float64Array(1);
 const f64Bytes = new Uint8Array(f64Tmp.buffer);
 
@@ -72,6 +77,12 @@ class CodeBuilder {
   }
   op(b) { this.code.push(b); return this; }
   i32c(v) { this.code.push(OP.i32_const); sleb(this.code, v); return this; }
+  f32c(v) {
+    this.code.push(OP.f32_const);
+    f32Tmp[0] = v;
+    for (let i = 0; i < 4; i++) this.code.push(f32Bytes[i]);
+    return this;
+  }
   f64c(v) {
     this.code.push(OP.f64_const);
     f64Tmp[0] = v;
@@ -85,13 +96,17 @@ class CodeBuilder {
   ld32(off = 0) { return this.mem(OP.i32_load, 2, off); }
   ld32u(off = 0) { return this.mem(OP.i32_load, 0, off); } // unaligned-safe i32.load
   ld64u(off = 0) { return this.mem(OP.i64_load, 0, off); } // unaligned-safe i64.load
+  ldv128u(off = 0) { this.code.push(0xfd, 0x00); uleb(this.code, 0); uleb(this.code, off); return this; }
+  simdOp(subOp) { this.code.push(0xfd); uleb(this.code, subOp); return this; }
   ld16u(off = 0) { return this.mem(OP.i32_load16_u, 1, off); }
   ld8u(off = 0) { return this.mem(OP.i32_load8_u, 0, off); }
+  ldf32(off = 0) { return this.mem(OP.f32_load, 2, off); }
   ldf64(off = 0) { return this.mem(OP.f64_load, 3, off); }
   st32(off = 0) { return this.mem(OP.i32_store, 2, off); }
   st32u(off = 0) { return this.mem(OP.i32_store, 0, off); }
   st16(off = 0) { return this.mem(OP.i32_store16, 1, off); }
   st8(off = 0) { return this.mem(OP.i32_store8, 0, off); }
+  stf32(off = 0) { return this.mem(OP.f32_store, 2, off); }
   stf64(off = 0) { return this.mem(OP.f64_store, 3, off); }
   block(t = VOID) { this.code.push(OP.block, t); return this; }
   loop(t = VOID) { this.code.push(OP.loop, t); return this; }
@@ -132,44 +147,59 @@ function encStr(s) {
   return out;
 }
 
-// Fast 8-byte unaligned i64 + 4-byte i32 match extension loop (with ctz byte-tail!)
+// Fast WASM SIMD128 16-byte + 8-byte i64 + 4-byte i32 match extension loop (with early-exit ctz byte-tail!)
 function emitFastMatchLoop(b, dataPtr, p1, p2, l, maxL, tmp, tmp64) {
-  if (tmp64 !== undefined) {
-    // 8-byte loop while l + 8 <= maxL
+  b.block();
+    // 16-byte SIMD128 loop while l + 16 <= maxL
     b.block().loop();
-      b.get(l).i32c(8).op(OP.i32_add).get(maxL).op(OP.i32_gt_s).brIf(1);
-      b.get(dataPtr).get(p1).get(l).op(OP.i32_add).op(OP.i32_add).ld64u(0)
-        .get(dataPtr).get(p2).get(l).op(OP.i32_add).op(OP.i32_add).ld64u(0)
-        .op(OP.i64_xor).tee(tmp64).op(OP.i64_eqz).op(OP.i32_eqz);
+      b.get(l).i32c(16).op(OP.i32_add).get(maxL).op(OP.i32_gt_s).brIf(1);
+      b.get(dataPtr).get(p1).get(l).op(OP.i32_add).op(OP.i32_add).ldv128u(0)
+        .get(dataPtr).get(p2).get(l).op(OP.i32_add).op(OP.i32_add).ldv128u(0)
+        .simdOp(0x23) // i8x16.eq
+        .simdOp(0x64) // i8x16.bitmask
+        .i32c(0xffff).op(OP.i32_xor).tee(tmp);
       b.if_();
-        b.get(l).get(tmp64).op(OP.i64_ctz).op(OP.i32_wrap_i64).i32c(3).op(OP.i32_shr_u).op(OP.i32_add).set(l);
-        b.br(2);
+        b.get(l).get(tmp).op(OP.i32_ctz).op(OP.i32_add).set(l);
+        b.br(3);
       b.end();
-      b.get(l).i32c(8).op(OP.i32_add).set(l);
+      b.get(l).i32c(16).op(OP.i32_add).set(l);
       b.br(0);
     b.end().end();
-  }
-  // 4-byte check (if 8-byte loop stopped because l + 8 > maxL)
-  b.block().loop();
-    b.get(l).i32c(4).op(OP.i32_add).get(maxL).op(OP.i32_gt_s).brIf(1);
-    b.get(dataPtr).get(p1).get(l).op(OP.i32_add).op(OP.i32_add).ld32u(0)
-      .get(dataPtr).get(p2).get(l).op(OP.i32_add).op(OP.i32_add).ld32u(0)
-      .op(OP.i32_xor).tee(tmp);
-    b.if_();
-      b.get(l).get(tmp).op(OP.i32_ctz).i32c(3).op(OP.i32_shr_u).op(OP.i32_add).set(l);
-      b.br(2);
-    b.end();
-    b.get(l).i32c(4).op(OP.i32_add).set(l);
-    b.br(0);
-  b.end().end();
-  // Tail bytes (at most 3 bytes)
-  b.block().loop();
-    b.get(l).get(maxL).op(OP.i32_ge_s).brIf(1);
-    b.get(dataPtr).get(p1).get(l).op(OP.i32_add).op(OP.i32_add).ld8u(0)
-      .get(dataPtr).get(p2).get(l).op(OP.i32_add).op(OP.i32_add).ld8u(0).op(OP.i32_ne).brIf(1);
-    b.get(l).i32c(1).op(OP.i32_add).set(l);
-    b.br(0);
-  b.end().end();
+    if (tmp64 !== undefined) {
+      // 8-byte check if l + 8 <= maxL
+      b.get(l).i32c(8).op(OP.i32_add).get(maxL).op(OP.i32_le_s).if_();
+        b.get(dataPtr).get(p1).get(l).op(OP.i32_add).op(OP.i32_add).ld64u(0)
+          .get(dataPtr).get(p2).get(l).op(OP.i32_add).op(OP.i32_add).ld64u(0)
+          .op(OP.i64_xor).tee(tmp64).op(OP.i64_eqz).if_();
+          b.get(l).i32c(8).op(OP.i32_add).set(l);
+        b.else_();
+          b.get(l).get(tmp64).op(OP.i64_ctz).op(OP.i32_wrap_i64).i32c(3).op(OP.i32_shr_u).op(OP.i32_add).set(l);
+          b.br(2);
+        b.end();
+      b.end();
+    }
+    // 4-byte check
+    b.block().loop();
+      b.get(l).i32c(4).op(OP.i32_add).get(maxL).op(OP.i32_gt_s).brIf(1);
+      b.get(dataPtr).get(p1).get(l).op(OP.i32_add).op(OP.i32_add).ld32u(0)
+        .get(dataPtr).get(p2).get(l).op(OP.i32_add).op(OP.i32_add).ld32u(0)
+        .op(OP.i32_xor).tee(tmp);
+      b.if_();
+        b.get(l).get(tmp).op(OP.i32_ctz).i32c(3).op(OP.i32_shr_u).op(OP.i32_add).set(l);
+        b.br(3);
+      b.end();
+      b.get(l).i32c(4).op(OP.i32_add).set(l);
+      b.br(0);
+    b.end().end();
+    // Tail bytes (at most 3 bytes)
+    b.block().loop();
+      b.get(l).get(maxL).op(OP.i32_ge_s).brIf(1);
+      b.get(dataPtr).get(p1).get(l).op(OP.i32_add).op(OP.i32_add).ld8u(0)
+        .get(dataPtr).get(p2).get(l).op(OP.i32_add).op(OP.i32_add).ld8u(0).op(OP.i32_ne).brIf(1);
+      b.get(l).i32c(1).op(OP.i32_add).set(l);
+      b.br(0);
+    b.end().end();
+  b.end();
 }
 
 // Fixed static memory offsets (all 8-byte aligned!)
@@ -222,23 +252,23 @@ function buildBackwardDPFunc() {
   const a1 = b.loc(I32), a2 = b.loc(I32), a3 = b.loc(I32), a4 = b.loc(I32);
   const cur = b.loc(I32), tok = b.loc(I32), sym = b.loc(I32);
 
-  const bestC = b.loc(F64), dc = b.loc(F64), bc = b.loc(F64), minVal = b.loc(F64), cand = b.loc(F64);
-  const v1 = b.loc(F64), v2 = b.loc(F64), v3 = b.loc(F64), v4 = b.loc(F64), rv = b.loc(F64);
+  const bestC = b.loc(I32), dc = b.loc(I32), bc = b.loc(I32), minVal = b.loc(I32), cand = b.loc(I32);
+  const v1 = b.loc(I32), v2 = b.loc(I32), v3 = b.loc(I32), v4 = b.loc(I32), rv = b.loc(I32);
 
   b.get(inEnd).get(inStart).op(OP.i32_sub).set(L);
 
   b.i32c(0).set(i);
   b.loop().block();
     b.get(i).i32c(3072).op(OP.i32_ge_s).brIf(0);
-    b.get(i).i32c(3).op(OP.i32_shl).f64c(1e30).stf64(MEM.RMQ_V);
+    b.get(i).i32c(2).op(OP.i32_shl).i32c(0x70000000).st32(MEM.RMQ_V);
     b.get(i).i32c(1).op(OP.i32_add).set(i);
     b.br(1);
   b.end().end();
 
-  b.get(dpCostPtr).get(L).i32c(3).op(OP.i32_shl).op(OP.i32_add).f64c(0).stf64(0);
+  b.get(dpCostPtr).get(L).i32c(2).op(OP.i32_shl).op(OP.i32_add).i32c(0).st32(0);
   b.get(L).i32c(511).op(OP.i32_and).set(idx);
   for (let lv = 0; lv < 6; lv++) {
-    b.get(idx).i32c(3).op(OP.i32_shl).f64c(0).stf64(MEM.RMQ_V + lv * 4096);
+    b.get(idx).i32c(2).op(OP.i32_shl).i32c(0).st32(MEM.RMQ_V + lv * 2048);
     b.get(idx).i32c(2).op(OP.i32_shl).get(L).st32(MEM.RMQ_A + lv * 2048);
   }
 
@@ -247,9 +277,9 @@ function buildBackwardDPFunc() {
     b.get(i).i32c(0).op(OP.i32_lt_s).brIf(1);
     b.get(inStart).get(i).op(OP.i32_add).set(absPos);
 
-    b.get(dataPtr).get(absPos).op(OP.i32_add).ld8u(0).i32c(3).op(OP.i32_shl).ldf64(MEM.LIT_COST)
-      .get(dpCostPtr).get(i).i32c(1).op(OP.i32_add).i32c(3).op(OP.i32_shl).op(OP.i32_add).ldf64(0)
-      .op(OP.f64_add).set(bestC);
+    b.get(dataPtr).get(absPos).op(OP.i32_add).ld8u(0).i32c(2).op(OP.i32_shl).ld32(MEM.LIT_COST)
+      .get(dpCostPtr).get(i).i32c(1).op(OP.i32_add).i32c(2).op(OP.i32_shl).op(OP.i32_add).ld32(0)
+      .op(OP.i32_add).set(bestC);
     b.i32c(1).set(bestL);
     b.i32c(0).set(bestD);
 
@@ -272,23 +302,28 @@ function buildBackwardDPFunc() {
             b.get(maxRem).set(al);
           b.end();
           b.get(al).i32c(3).op(OP.i32_ge_s).if_();
-            b.get(al).ld8u(MEM.LEN_BUCKET).i32c(3).op(OP.i32_shl).ldf64(MEM.BUCKET_COST)
-              .get(dist).ld8u(MEM.DIST_SYM).i32c(3).op(OP.i32_shl).ldf64(MEM.DIST_SYM_COST)
-              .op(OP.f64_add)
-              .get(dpCostPtr).get(i).get(al).op(OP.i32_add).i32c(3).op(OP.i32_shl).op(OP.i32_add).ldf64(0)
-              .op(OP.f64_add).tee(cand);
-            b.get(bestC).op(OP.f64_lt).if_();
+            b.get(al).ld8u(MEM.LEN_BUCKET).i32c(2).op(OP.i32_shl).ld32(MEM.BUCKET_COST)
+              .get(dist).ld8u(MEM.DIST_SYM).i32c(2).op(OP.i32_shl).ld32(MEM.DIST_SYM_COST)
+              .op(OP.i32_add)
+              .get(dpCostPtr).get(i).get(al).op(OP.i32_add).i32c(2).op(OP.i32_shl).op(OP.i32_add).ld32(0)
+              .op(OP.i32_add).tee(cand);
+            b.get(bestC).op(OP.i32_lt_u).if_();
               b.get(cand).set(bestC);
               b.get(al).set(bestL);
               b.get(dist).set(bestD);
             b.end();
           b.end();
         b.else_();
-          b.get(prevHi).i32c(1).op(OP.i32_add).set(segLo);
-          b.get(tag).set(prevHi);
+          b.get(tag).i32c(0x4000).op(OP.i32_and).if_();
+            b.i32c(3).set(segLo);
+            b.get(tag).i32c(0x3fff).op(OP.i32_and).set(al);
+          b.else_();
+            b.get(prevHi).i32c(1).op(OP.i32_add).set(segLo);
+            b.get(tag).tee(al).set(prevHi);
+          b.end();
           b.get(segLo).get(maxRem).op(OP.i32_le_s).if_();
-            b.get(tag).get(maxRem).get(tag).get(maxRem).op(OP.i32_lt_s).op(OP.select).set(segHi);
-            b.get(dist).ld8u(MEM.DIST_SYM).i32c(3).op(OP.i32_shl).ldf64(MEM.DIST_SYM_COST).set(dc);
+            b.get(al).get(maxRem).get(al).get(maxRem).op(OP.i32_lt_s).op(OP.select).set(segHi);
+            b.get(dist).ld8u(MEM.DIST_SYM).i32c(2).op(OP.i32_shl).ld32(MEM.DIST_SYM_COST).set(dc);
             b.get(segLo).ld8u(MEM.LEN_BUCKET).set(bStart);
             b.get(segHi).ld8u(MEM.LEN_BUCKET).set(bEnd);
             b.get(bStart).set(bk);
@@ -299,21 +334,21 @@ function buildBackwardDPFunc() {
               b.get(bk).i32c(2).op(OP.i32_shl).ld32(MEM.B_HI).set(bhi);
               b.get(segLo).get(blo).get(segLo).get(blo).op(OP.i32_gt_s).op(OP.select).set(a);
               b.get(segHi).get(bhi).get(segHi).get(bhi).op(OP.i32_lt_s).op(OP.select).set(c);
-              b.get(bk).i32c(3).op(OP.i32_shl).ldf64(MEM.BUCKET_COST).get(dc).op(OP.f64_add).set(bc);
+              b.get(bk).i32c(2).op(OP.i32_shl).ld32(MEM.BUCKET_COST).get(dc).op(OP.i32_add).set(bc);
 
               b.get(a).get(c).op(OP.i32_eq).if_();
                 b.get(i).get(a).op(OP.i32_add).tee(minPos);
-                b.i32c(3).op(OP.i32_shl).get(dpCostPtr).op(OP.i32_add).ldf64(0).set(minVal);
+                b.i32c(2).op(OP.i32_shl).get(dpCostPtr).op(OP.i32_add).ld32(0).set(minVal);
               b.else_();
                 b.get(c).get(a).op(OP.i32_sub).i32c(1).op(OP.i32_add).ld8u(MEM.LOG2).tee(lg);
                 b.i32c(1).get(lg).op(OP.i32_shl).set(span);
-                b.i32c(12).op(OP.i32_shl).i32c(MEM.RMQ_V).op(OP.i32_add).set(rvOff);
+                b.i32c(11).op(OP.i32_shl).i32c(MEM.RMQ_V).op(OP.i32_add).set(rvOff);
                 b.get(lg).i32c(11).op(OP.i32_shl).i32c(MEM.RMQ_A).op(OP.i32_add).set(raOff);
                 b.get(i).get(a).op(OP.i32_add).i32c(511).op(OP.i32_and).set(i1);
                 b.get(i).get(c).op(OP.i32_add).get(span).op(OP.i32_sub).i32c(1).op(OP.i32_add).i32c(511).op(OP.i32_and).set(i2);
-                b.get(rvOff).get(i1).i32c(3).op(OP.i32_shl).op(OP.i32_add).ldf64(0).tee(minVal);
-                b.get(rvOff).get(i2).i32c(3).op(OP.i32_shl).op(OP.i32_add).ldf64(0).tee(rv);
-                b.op(OP.f64_le).if_();
+                b.get(rvOff).get(i1).i32c(2).op(OP.i32_shl).op(OP.i32_add).ld32(0).tee(minVal);
+                b.get(rvOff).get(i2).i32c(2).op(OP.i32_shl).op(OP.i32_add).ld32(0).tee(rv);
+                b.op(OP.i32_le_u).if_();
                   b.get(raOff).get(i1).i32c(2).op(OP.i32_shl).op(OP.i32_add).ld32(0).set(minPos);
                 b.else_();
                   b.get(rv).set(minVal);
@@ -321,8 +356,8 @@ function buildBackwardDPFunc() {
                 b.end();
               b.end();
 
-              b.get(bc).get(minVal).op(OP.f64_add).tee(cand);
-              b.get(bestC).op(OP.f64_lt).if_();
+              b.get(bc).get(minVal).op(OP.i32_add).tee(cand);
+              b.get(bestC).op(OP.i32_lt_u).if_();
                 b.get(cand).set(bestC);
                 b.get(minPos).get(i).op(OP.i32_sub).set(bestL);
                 b.get(dist).set(bestD);
@@ -339,56 +374,56 @@ function buildBackwardDPFunc() {
       b.end().end();
     b.end();
 
-    b.get(dpCostPtr).get(i).i32c(3).op(OP.i32_shl).op(OP.i32_add).get(bestC).stf64(0);
+    b.get(dpCostPtr).get(i).i32c(2).op(OP.i32_shl).op(OP.i32_add).get(bestC).st32(0);
     b.get(dpLenPtr).get(i).i32c(1).op(OP.i32_shl).op(OP.i32_add).get(bestL).st16(0);
     b.get(dpDistPtr).get(i).i32c(1).op(OP.i32_shl).op(OP.i32_add).get(bestD).st16(0);
 
     b.get(i).i32c(511).op(OP.i32_and).set(idx);
-    b.get(idx).i32c(3).op(OP.i32_shl).get(bestC).stf64(MEM.RMQ_V);
+    b.get(idx).i32c(2).op(OP.i32_shl).get(bestC).st32(MEM.RMQ_V);
     b.get(idx).i32c(2).op(OP.i32_shl).get(i).st32(MEM.RMQ_A);
 
     b.get(i).i32c(1).op(OP.i32_add).i32c(511).op(OP.i32_and).set(r);
-    b.get(bestC).get(r).i32c(3).op(OP.i32_shl).ldf64(MEM.RMQ_V).tee(rv).op(OP.f64_le).if_();
+    b.get(bestC).get(r).i32c(2).op(OP.i32_shl).ld32(MEM.RMQ_V).tee(rv).op(OP.i32_le_u).if_();
       b.get(bestC).set(v1); b.get(i).set(a1);
     b.else_();
       b.get(rv).set(v1); b.get(r).i32c(2).op(OP.i32_shl).ld32(MEM.RMQ_A).set(a1);
     b.end();
-    b.get(idx).i32c(3).op(OP.i32_shl).get(v1).stf64(MEM.RMQ_V + 4096);
+    b.get(idx).i32c(2).op(OP.i32_shl).get(v1).st32(MEM.RMQ_V + 2048);
     b.get(idx).i32c(2).op(OP.i32_shl).get(a1).st32(MEM.RMQ_A + 2048);
 
     b.get(i).i32c(2).op(OP.i32_add).i32c(511).op(OP.i32_and).set(r);
-    b.get(v1).get(r).i32c(3).op(OP.i32_shl).ldf64(MEM.RMQ_V + 4096).tee(rv).op(OP.f64_le).if_();
+    b.get(v1).get(r).i32c(2).op(OP.i32_shl).ld32(MEM.RMQ_V + 2048).tee(rv).op(OP.i32_le_u).if_();
       b.get(v1).set(v2); b.get(a1).set(a2);
     b.else_();
       b.get(rv).set(v2); b.get(r).i32c(2).op(OP.i32_shl).ld32(MEM.RMQ_A + 2048).set(a2);
     b.end();
-    b.get(idx).i32c(3).op(OP.i32_shl).get(v2).stf64(MEM.RMQ_V + 8192);
+    b.get(idx).i32c(2).op(OP.i32_shl).get(v2).st32(MEM.RMQ_V + 4096);
     b.get(idx).i32c(2).op(OP.i32_shl).get(a2).st32(MEM.RMQ_A + 4096);
 
     b.get(i).i32c(4).op(OP.i32_add).i32c(511).op(OP.i32_and).set(r);
-    b.get(v2).get(r).i32c(3).op(OP.i32_shl).ldf64(MEM.RMQ_V + 8192).tee(rv).op(OP.f64_le).if_();
+    b.get(v2).get(r).i32c(2).op(OP.i32_shl).ld32(MEM.RMQ_V + 4096).tee(rv).op(OP.i32_le_u).if_();
       b.get(v2).set(v3); b.get(a2).set(a3);
     b.else_();
       b.get(rv).set(v3); b.get(r).i32c(2).op(OP.i32_shl).ld32(MEM.RMQ_A + 4096).set(a3);
     b.end();
-    b.get(idx).i32c(3).op(OP.i32_shl).get(v3).stf64(MEM.RMQ_V + 12288);
+    b.get(idx).i32c(2).op(OP.i32_shl).get(v3).st32(MEM.RMQ_V + 6144);
     b.get(idx).i32c(2).op(OP.i32_shl).get(a3).st32(MEM.RMQ_A + 6144);
 
     b.get(i).i32c(8).op(OP.i32_add).i32c(511).op(OP.i32_and).set(r);
-    b.get(v3).get(r).i32c(3).op(OP.i32_shl).ldf64(MEM.RMQ_V + 12288).tee(rv).op(OP.f64_le).if_();
+    b.get(v3).get(r).i32c(2).op(OP.i32_shl).ld32(MEM.RMQ_V + 6144).tee(rv).op(OP.i32_le_u).if_();
       b.get(v3).set(v4); b.get(a3).set(a4);
     b.else_();
       b.get(rv).set(v4); b.get(r).i32c(2).op(OP.i32_shl).ld32(MEM.RMQ_A + 6144).set(a4);
     b.end();
-    b.get(idx).i32c(3).op(OP.i32_shl).get(v4).stf64(MEM.RMQ_V + 16384);
+    b.get(idx).i32c(2).op(OP.i32_shl).get(v4).st32(MEM.RMQ_V + 8192);
     b.get(idx).i32c(2).op(OP.i32_shl).get(a4).st32(MEM.RMQ_A + 8192);
 
     b.get(i).i32c(16).op(OP.i32_add).i32c(511).op(OP.i32_and).set(r);
-    b.get(v4).get(r).i32c(3).op(OP.i32_shl).ldf64(MEM.RMQ_V + 16384).tee(rv).op(OP.f64_le).if_();
-      b.get(idx).i32c(3).op(OP.i32_shl).get(v4).stf64(MEM.RMQ_V + 20480);
+    b.get(v4).get(r).i32c(2).op(OP.i32_shl).ld32(MEM.RMQ_V + 8192).tee(rv).op(OP.i32_le_u).if_();
+      b.get(idx).i32c(2).op(OP.i32_shl).get(v4).st32(MEM.RMQ_V + 10240);
       b.get(idx).i32c(2).op(OP.i32_shl).get(a4).st32(MEM.RMQ_A + 10240);
     b.else_();
-      b.get(idx).i32c(3).op(OP.i32_shl).get(rv).stf64(MEM.RMQ_V + 20480);
+      b.get(idx).i32c(2).op(OP.i32_shl).get(rv).st32(MEM.RMQ_V + 10240);
       b.get(idx).i32c(2).op(OP.i32_shl).get(r).i32c(2).op(OP.i32_shl).ld32(MEM.RMQ_A + 8192).st32(MEM.RMQ_A + 10240);
     b.end();
 
@@ -645,11 +680,22 @@ function buildGraphFunc() {
       b.end();
 
       b.get(fastD).i32c(0).op(OP.i32_gt_s).if_();
-        b.get(eLen).get(maxEdges).op(OP.i32_lt_s).if_();
-          // Tag with 0x8000 (point-edge): evaluates k=min(maxL,maxRem) in O(1) instead of 29 RMQ lookups (3-5x faster DP!)
+        b.get(eLen).i32c(2).op(OP.i32_add).get(maxEdges).op(OP.i32_lt_s).if_();
+          // Tag with 0x8000 (point-edge): evaluates k=min(maxL,maxRem) in O(1)
           b.get(edgesPtr).get(eLen).i32c(2).op(OP.i32_shl).op(OP.i32_add)
             .get(maxL).i32c(0x8000).op(OP.i32_or).i32c(16).op(OP.i32_shl).get(fastD).op(OP.i32_or).st32(0);
           b.get(eLen).i32c(1).op(OP.i32_add).set(eLen);
+          // On bpp > 1 monochrome runs where d=bpp ALSO matches maxL bytes, emit d=bpp too (avoids forcing rare ds0)!
+          b.get(fastD).i32c(1).op(OP.i32_eq)
+            .get(bpp).i32c(1).op(OP.i32_gt_s).op(OP.i32_and)
+            .get(pos).get(bpp).op(OP.i32_ge_s).op(OP.i32_and).if_();
+            b.get(sameBppPtr).get(pos).get(bpp).op(OP.i32_sub).i32c(1).op(OP.i32_shl).op(OP.i32_add).ld16u(0)
+              .get(maxL).op(OP.i32_ge_s).if_();
+              b.get(edgesPtr).get(eLen).i32c(2).op(OP.i32_shl).op(OP.i32_add)
+                .get(maxL).i32c(0x8000).op(OP.i32_or).i32c(16).op(OP.i32_shl).get(bpp).op(OP.i32_or).st32(0);
+              b.get(eLen).i32c(1).op(OP.i32_add).set(eLen);
+            b.end();
+          b.end();
         b.end();
         b.br(1);
       b.end();
@@ -676,7 +722,7 @@ function buildGraphFunc() {
           b.get(l).set(recLenArg);
           b.get(d).set(recDistArg);
           emitRecordMatch();
-          b.get(l).get(maxL).op(OP.i32_eq).get(d).get(bpp).op(OP.i32_le_s).op(OP.i32_and).brIf(2);
+          b.get(l).get(maxL).op(OP.i32_eq).get(d).get(bpp).op(OP.i32_eq).op(OP.i32_and).brIf(2);
         b.end();
         b.get(pi).i32c(1).op(OP.i32_add).set(pi);
         b.br(0);
@@ -902,13 +948,24 @@ function buildGraphFunc() {
             b.get(mask).get(mask).i32c(1).op(OP.i32_sub).op(OP.i32_and).set(mask);
             b.get(ds).i32c(1).op(OP.i32_shl).ld16u(MEM.REC_ALTLEN).tee(al);
             b.i32c(3).op(OP.i32_ge_s).if_();
-              b.get(al).i32c(1).op(OP.i32_shl).ld16u(MEM.REC_SUBLEN).tee(tmp);
-              b.i32c(8).op(OP.i32_gt_s)
-                .get(tmp).ld8u(MEM.DIST_SYM).get(ds).op(OP.i32_ne).op(OP.i32_and).if_();
-                b.get(edgesPtr).get(eLen).i32c(2).op(OP.i32_shl).op(OP.i32_add)
-                  .get(al).i32c(0x8000).op(OP.i32_or).i32c(16).op(OP.i32_shl)
-                  .get(ds).i32c(1).op(OP.i32_shl).ld16u(MEM.REC_ALTDIST).op(OP.i32_or).st32(0);
-                b.get(eLen).i32c(1).op(OP.i32_add).set(eLen);
+              b.get(bpp).i32c(1).op(OP.i32_gt_s).get(ds).i32c(3).op(OP.i32_le_s).op(OP.i32_and).if_();
+                // bpp>1 0-extra-bit distances (d=1..4): NEVER prune by sublen>8, emit full [3..al] RMQ range (0x4000)!
+                b.get(al).i32c(1).op(OP.i32_shl).ld16u(MEM.REC_SUBLEN).ld8u(MEM.DIST_SYM).get(ds).op(OP.i32_ne)
+                  .i32c(3 * 2).ld16u(MEM.REC_SUBLEN).ld8u(MEM.DIST_SYM).get(ds).op(OP.i32_ne).op(OP.i32_or).if_();
+                  b.get(edgesPtr).get(eLen).i32c(2).op(OP.i32_shl).op(OP.i32_add)
+                    .get(al).i32c(0x4000).op(OP.i32_or).i32c(16).op(OP.i32_shl)
+                    .get(ds).i32c(1).op(OP.i32_shl).ld16u(MEM.REC_ALTDIST).op(OP.i32_or).st32(0);
+                  b.get(eLen).i32c(1).op(OP.i32_add).set(eLen);
+                b.end();
+              b.else_();
+                b.get(al).i32c(1).op(OP.i32_shl).ld16u(MEM.REC_SUBLEN).tee(tmp);
+                b.i32c(8).op(OP.i32_gt_s)
+                  .get(tmp).ld8u(MEM.DIST_SYM).get(ds).op(OP.i32_ne).op(OP.i32_and).if_();
+                  b.get(edgesPtr).get(eLen).i32c(2).op(OP.i32_shl).op(OP.i32_add)
+                    .get(al).i32c(0x8000).op(OP.i32_or).i32c(16).op(OP.i32_shl)
+                    .get(ds).i32c(1).op(OP.i32_shl).ld16u(MEM.REC_ALTDIST).op(OP.i32_or).st32(0);
+                  b.get(eLen).i32c(1).op(OP.i32_add).set(eLen);
+                b.end();
               b.end();
             b.end();
             b.br(0);
@@ -1139,6 +1196,7 @@ let u8 = new Uint8Array(wasmMem.buffer);
 let u16 = new Uint16Array(wasmMem.buffer);
 let i32 = new Int32Array(wasmMem.buffer);
 let u32 = new Uint32Array(wasmMem.buffer);
+let f32 = new Float32Array(wasmMem.buffer);
 let f64 = new Float64Array(wasmMem.buffer);
 
 function refreshViews() {
@@ -1147,6 +1205,7 @@ function refreshViews() {
   u16 = new Uint16Array(buf);
   i32 = new Int32Array(buf);
   u32 = new Uint32Array(buf);
+  f32 = new Float32Array(buf);
   f64 = new Float64Array(buf);
 }
 
@@ -1176,12 +1235,12 @@ const align8 = (x) => (x + 7) & ~7;
 
 export function allocateImageArena(N, maxEdges) {
   let ptr = MEM.BASE_DYN;
-  const dataPtr = ptr; ptr = align8(ptr + N + 16);
+  const dataPtr = ptr; ptr = align8(ptr + N + 32);
   const offsetsPtr = ptr; ptr = align8(ptr + (N + 2) * 4);
   const edgesPtr = ptr; ptr = align8(ptr + maxEdges * 4);
   // Scratch region aliased cleanly across disjoint phases (buildGraph -> backwardDP phase 1 -> traceback):
   //   buildGraph uses:       same1 (2*(N+2)), sameBpp (2*(N+2))
-  //   backwardDP DP uses:    dpLen (2*(N+2)), dpDist (2*(N+2)), dpCost (8*(N+2))
+  //   backwardDP DP uses:    dpLen (2*(N+2)), dpDist (2*(N+2)), dpCost (4*(N+2) f32!)
   //   backwardDP traceback:  reads dpLen/dpDist/dataPtr only; writes outLits/outDists/outPos into dead dpCost!
   const scratchPtr = ptr;
   const same1Ptr = scratchPtr;
@@ -1193,7 +1252,7 @@ export function allocateImageArena(N, maxEdges) {
   const outDistsPtr = align8(outLitsPtr + (N + 2) * 2);
   const outPosPtr = align8(outDistsPtr + (N + 2) * 2);
   const endBuild = align8(sameBppPtr + (N + 2) * 2);
-  const endDpCost = align8(dpCostPtr + (N + 2) * 8);
+  const endDpCost = align8(dpCostPtr + (N + 2) * 4);
   const endOut = align8(outPosPtr + (N + 2) * 4);
   ensureWasmBytes(Math.max(endBuild, endDpCost, endOut) + 65536);
   return {
@@ -1212,9 +1271,14 @@ export function wasmBuildGraph(data, arena, probes, bpp, btDepth, hc3Chain, phra
 }
 
 export function wasmBackwardDP(inStart, inEnd, arena, litCost, bucketCost, distSymCost, wantPos) {
-  f64.set(litCost, MEM.LIT_COST >>> 3);
-  f64.set(bucketCost, MEM.BUCKET_COST >>> 3);
-  f64.set(distSymCost, MEM.DIST_SYM_COST >>> 3);
+  const L = inEnd - inStart;
+  const scale = L > 1000000 ? 32 : (L > 400000 ? 128 : 256);
+  const lcOff = MEM.LIT_COST >>> 2;
+  const bcOff = MEM.BUCKET_COST >>> 2;
+  const dcOff = MEM.DIST_SYM_COST >>> 2;
+  for (let i = 0; i < 286; i++) u32[lcOff + i] = Math.round(litCost[i] * scale);
+  for (let i = 0; i < 29; i++) u32[bcOff + i] = Math.round(bucketCost[i] * scale);
+  for (let i = 0; i < 30; i++) u32[dcOff + i] = Math.round(distSymCost[i] * scale);
   const nTok = wasmInst.exports.backwardDP(
     inStart, inEnd, arena.dataPtr, arena.offsetsPtr, arena.edgesPtr,
     arena.dpCostPtr, arena.dpLenPtr, arena.dpDistPtr,
