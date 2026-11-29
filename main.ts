@@ -617,7 +617,7 @@ function buildCompactGreyShadowForms(
   const multiPos: number[] = [];
   for (let p = 0; p < N; p++) if (cands[g[p]].length > 1) multiPos.push(p);
 
-  const runLogICM = (initIdx: Uint8Array, iters = 10): Uint8Array => {
+  const runLogICM = (initIdx: Uint8Array, iters = 12): Uint8Array => {
     const idx = initIdx.slice();
     for (let it = 0; it < iters; it++) {
       let ch = 0;
@@ -634,8 +634,7 @@ function buildCompactGreyShadowForms(
           const s = c[j];
           const e = (hL ? logD[(s - iL) & 255] : 0)
             + (hR ? logD[(s - iR) & 255] : 0)
-            + (hU ? logD[(s - iU) & 255] : 0)
-            + (hD ? logD[(s - iD) & 255] : 0);
+            + 2.0 * ((hU ? logD[(s - iU) & 255] : 0) + (hD ? logD[(s - iD) & 255] : 0));
           if (e < bestE) { bestE = e; bestS = s; }
         }
         if (bestS !== idx[p]) { idx[p] = bestS; ch++; }
@@ -679,7 +678,7 @@ function buildCompactGreyShadowForms(
         out[p] = bestV > 0 ? placed[bestH].map.get(u)! : canonIdx[u];
       }
     }
-    outForms.push({ samples: runLogICM(out, 8), plte, canonIdx, rawGrey: g });
+    outForms.push({ samples: runLogICM(out, 12), plte, canonIdx, rawGrey: g });
   }
   // Candidate 2: Exact Column-Viterbi DP (shines on mixed photo+text grey screenshots)
   {
@@ -781,10 +780,10 @@ function transparentKey(rgba: Uint8Array, grey: boolean): number | null {
 }
 
 const DB4_TEMPLATES: number[][] = [
-  [0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1],
-  [0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1],
-  [0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 1, 1, 0, 1],
-  [0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1],
+  [0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 1], // B(2,4)#9 (optimal on font8x8 f1!)
+  [0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 1, 1, 0, 1], // B(2,4)#12
+  [0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1], // B(2,4)#0
+  [0, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 0, 1], // B(2,4)#11
 ];
 
 function buildOverlappedDb4Form(
@@ -964,20 +963,47 @@ function buildOverlappedDb4Form(
             }
           }
         }
-        let startF = flist[0], bestFirst = -1;
-        for (const f of flist) if (firstFg[f] > bestFirst) { bestFirst = firstFg[f]; startF = f; }
-        const ord = [startF];
-        const uF = new Uint8Array(U);
-        uF[startF] = 1;
-        while (ord.length < flist.length) {
-          const last = ord[ord.length - 1];
-          let nxt = -1, bestT = -1, bestC = -1;
-          for (const f of flist) {
-            if (uF[f]) continue;
-            const tw = trans[last * U + f];
-            if (tw > bestT || (tw === bestT && cnt[f] > bestC)) { bestT = tw; bestC = cnt[f]; nxt = f; }
+        let ord: number[];
+        if (flist.length <= 8) {
+          const n = flist.length;
+          const uP = new Uint8Array(n);
+          const perm = new Int32Array(n);
+          const Wm = Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => trans[flist[i] * U + flist[j]]));
+          let bestSc = -1e18;
+          ord = flist.slice();
+          const rec = (d: number, sc: number) => {
+            if (d === n) {
+              if (sc > bestSc) { bestSc = sc; ord = Array.from(perm, (k) => flist[k]); }
+              return;
+            }
+            for (let i = 0; i < n; i++) {
+              if (uP[i]) continue;
+              uP[i] = 1; perm[d] = i;
+              let add = d === 0 ? firstFg[flist[i]] * 2 : 0;
+              if (d > 0) {
+                for (let k = 0; k < d; k++) add -= (Wm[perm[k]][i] + Wm[i][perm[k]]) * Math.log2(1 + d - k);
+              }
+              rec(d + 1, sc + add);
+              uP[i] = 0;
+            }
+          };
+          rec(0, 0);
+        } else {
+          let startF = flist[0], bestFirst = -1;
+          for (const f of flist) if (firstFg[f] > bestFirst) { bestFirst = firstFg[f]; startF = f; }
+          ord = [startF];
+          const uF = new Uint8Array(U);
+          uF[startF] = 1;
+          while (ord.length < flist.length) {
+            const last = ord[ord.length - 1];
+            let nxt = -1, bestT = -1, bestC = -1;
+            for (const f of flist) {
+              if (uF[f]) continue;
+              const tw = trans[last * U + f];
+              if (tw > bestT || (tw === bestT && cnt[f] > bestC)) { bestT = tw; bestC = cnt[f]; nxt = f; }
+            }
+            uF[nxt] = 1; ord.push(nxt);
           }
-          uF[nxt] = 1; ord.push(nxt);
         }
         optGroups.push([b, ord]);
       } else {
@@ -995,6 +1021,7 @@ function buildOverlappedDb4Form(
     const plteCids: number[] = [];
     const bgZero = new Int16Array(U).fill(-1);
     const pairBase = new Int16Array(U * U).fill(-1);
+    const fgToBg = new Int16Array(U).fill(-1);
     const putC0At0 = !bgMap.has(0);
     if (putC0At0) plteCids.push(0, 0, 0, 0);
 
@@ -1002,6 +1029,7 @@ function buildOverlappedDb4Form(
       bgZero[b] = plteCids.length;
       for (const fg of flist) {
         pairBase[b * U + fg] = plteCids.length;
+        if (fgToBg[fg] < 0) fgToBg[fg] = b;
         for (let j = 0; j < 16; j++) plteCids.push(d16[j] ? fg : b);
       }
       plteCids.push(b, b, b);
@@ -1136,6 +1164,8 @@ function buildOverlappedDb4Form(
         const p0 = grid[r0 + x], p1 = grid[r1 + x], p2 = grid[r2 + x], p3 = grid[r3 + x];
         if (p0 === p1 && p1 === p2 && p2 === p3 && bgZero[p0] >= 0) {
           ckKind[x] = 1; ckA[x] = p0;
+        } else if (p0 === p1 && p1 === p2 && p2 === p3 && fgToBg[p0] >= 0 && pairBase[fgToBg[p0] * U + p0] >= 0) {
+          ckKind[x] = 2; ckA[x] = fgToBg[p0]; ckB[x] = p0;
         } else {
           let a = p0, b = -1, ok2 = true;
           if (p1 !== a) b = p1;
@@ -1304,8 +1334,8 @@ function buildOverlappedDb4Form(
     const zBuf = useZ9
       ? deflateSync(raw, { level: 9, memLevel: 8 })
       : deflateSync(raw, { level: 5, memLevel: 5 });
-    // Weight PLTE bytes by 1.18x during zlib screening since Zopfli shrinks IDAT ~16% while PLTE is fixed!
-    const totFast = zBuf.length + 12 + Math.round(plteCids.length * 3 * 1.18);
+    // Weight PLTE bytes by 1.50x during zlib screening since Zopfli shrinks IDAT ~16% while PLTE is fixed!
+    const totFast = zBuf.length + 12 + Math.round(plteCids.length * 3 * 1.50);
     return {
       totFast,
       plteCids,
@@ -1321,8 +1351,9 @@ function buildOverlappedDb4Form(
   const h0 = orderedHubs[0];
   const h0All: [number, number][] = hubFgs[h0].slice(0, 12).map((cp) => [h0, cp.fg]);
   const baseConfigs: { sel: [number, number][]; trigs: [number, number][][] }[] = [];
-  if (h0All.length > 6) baseConfigs.push({ sel: h0All.slice(0, 6), trigs: [h0All.slice(0, 6)] });
-  if (h0All.length > 8) baseConfigs.push({ sel: h0All.slice(0, 8), trigs: [h0All.slice(0, 8)] });
+  for (const m of [5, 6, 7, 8, 9, 10]) {
+    if (h0All.length > m) baseConfigs.push({ sel: h0All.slice(0, m), trigs: [h0All.slice(0, m)] });
+  }
   baseConfigs.push({ sel: h0All, trigs: [h0All] });
 
   // Screen primary hub configs first (both f0 and f1)
@@ -1347,14 +1378,14 @@ function buildOverlappedDb4Form(
     const r0 = buildConfig(nextSel, nextTrigs, DB4_TEMPLATES[0], curBest.useF1, 25, false);
     const r1 = buildConfig(nextSel, nextTrigs, DB4_TEMPLATES[0], !curBest.useF1, 25, false);
     const rBest = (r0 && r1) ? (r0.totFast <= r1.totFast ? r0 : r1) : (r0 ?? r1);
-    if (rBest && rBest.totFast + 6 < curBest.totFast) {
+    if (rBest && rBest.totFast + 24 < curBest.totFast) {
       curBest = rBest;
     }
   }
 
-  // Sweep top 2 De Bruijn templates x mtf on the winning pair set (fast 6-combo screen), then L9 on top 2!
+  // Sweep top 4 De Bruijn templates x mtf on the winning pair set, then L9 on top 2!
   const screened: BuildRes[] = [curBest];
-  for (let ti = 0; ti < 2; ti++) {
+  for (let ti = 0; ti < DB4_TEMPLATES.length; ti++) {
     const tmpl = DB4_TEMPLATES[ti];
     for (const mtf of [15, 25]) {
       const f1Modes = ti === 0 ? [curBest.useF1, !curBest.useF1] : [curBest.useF1];
@@ -1397,9 +1428,9 @@ function buildOverlappedDb4Form(
   return { plte, raw: bestRes.raw, hints: bestRes.hints, z9Idat: bestIdat, totalZ9: bestZ9 };
 }
 
-function packBinKSCS(patCounts: Map<number, number>, K: number, minCnt = 1): { bits: number[]; pos: Map<number, number> } {
+function packBinKSCS(patCounts: Map<number, number>, K: number, minCnt = 1, zeroPin = false): { bits: number[]; pos: Map<number, number> } {
   const zeroStr = '0'.repeat(K);
-  const strs: string[] = [zeroStr];
+  const strs: string[] = [];
   const pats = Array.from(patCounts.entries())
     .filter(([m, c]) => m !== 0 && c >= minCnt)
     .sort((a, b) => b[1] - a[1] || a[0] - b[0]);
@@ -1413,20 +1444,22 @@ function packBinKSCS(patCounts: Map<number, number>, K: number, minCnt = 1): { b
     for (let o = maxO; o >= 1; o--) if (a.endsWith(b.slice(0, o))) return o;
     return 0;
   };
-  let cur = strs.slice();
+  let cur: string[] = [zeroStr, ...strs];
   while (cur.length > 1) {
     let bi = 0, bj = 1, bOv = -1;
+    const jStart = zeroPin ? 1 : 0;
     for (let i = 0; i < cur.length; i++) {
-      for (let j = 0; j < cur.length; j++) {
+      for (let j = jStart; j < cur.length; j++) {
         if (i === j) continue;
         const ov = overlap(cur[i], cur[j]);
         if (ov > bOv) { bOv = ov; bi = i; bj = j; }
       }
     }
     const merged = cur[bi] + cur[bj].slice(bOv);
-    const next: string[] = [];
-    for (let k = 0; k < cur.length; k++) if (k !== bi && k !== bj && !merged.includes(cur[k])) next.push(cur[k]);
-    next.push(merged);
+    const next: string[] = zeroPin ? [bi === 0 ? merged : cur[0]] : [];
+    const kStart = zeroPin ? 1 : 0;
+    for (let k = kStart; k < cur.length; k++) if (k !== bi && k !== bj && !merged.includes(cur[k])) next.push(cur[k]);
+    if (!zeroPin || bi !== 0) next.push(merged);
     cur = next;
   }
   const bits = Array.from(cur[0], (ch) => (ch === '1' ? 1 : 0));
@@ -1580,7 +1613,7 @@ function buildK7SuperstringForm(
         }
       }
       if (pats.size === 0) continue;
-      const ss = packBinKSCS(pats, K, fi === 0 ? 1 : minSecondaryCnt);
+      const ss = packBinKSCS(pats, K, fi === 0 ? 1 : minSecondaryCnt, fi === 0);
       let ov = 0;
       for (let o = Math.min(K, plteCids.length, ss.bits.length); o >= 1; o--) {
         let ok = true;
@@ -1633,50 +1666,54 @@ function buildK7SuperstringForm(
     for (let c = 0; c < U; c++) if (!present[c]) plteCids.push(c);
     if (plteCids.length > 256) return null;
 
+    // General K-tuple & 4-tuple lookup tables over entire PLTE (catches [fg^K] vertical stems + cross-overlaps!)
+    const tposK = new Map<string, number>();
+    for (let i = 0; i + K <= plteCids.length; i++) {
+      let s = '';
+      for (let d = 0; d < K; d++) s += (d ? ',' : '') + plteCids[i + d];
+      if (!tposK.has(s)) tposK.set(s, i);
+    }
+    const tpos4 = new Map<number, number>();
+    const key4 = (a: number, b: number, c: number, d: number) => ((a << 21) | (b << 14) | (c << 7) | d) >>> 0;
+    for (let i = 0; i + 4 <= plteCids.length; i++) {
+      const k4 = key4(plteCids[i], plteCids[i + 1], plteCids[i + 2], plteCids[i + 3]);
+      if (!tpos4.has(k4)) tpos4.set(k4, i);
+    }
+
     const canon = new Uint8Array(U);
-    for (let c = 0; c < U; c++) canon[c] = bgZero4[c] >= 0 ? bgZero4[c] : plteCids.indexOf(c);
+    for (let c = 0; c < U; c++) {
+      let tkKey = '';
+      for (let d = 0; d < K; d++) tkKey += (d ? ',' : '') + c;
+      const tk = tposK.get(tkKey);
+      if (tk !== undefined) canon[c] = tk;
+      else {
+        const t4 = tpos4.get(key4(c, c, c, c));
+        canon[c] = t4 !== undefined ? t4 : plteCids.indexOf(c);
+      }
+    }
     const idx = new Uint8Array(w * h);
     for (let p = 0; p < w * h; p++) idx[p] = canon[grid[p]];
     const rft = new Uint8Array(h);
-
-    const fgBlkByColor = new Map<number, { base: number; pos: Map<number, number> }>();
-    for (const fb of fgBlocks) fgBlkByColor.set(fb.f, fb);
 
     for (const sy of stripsK) {
       rft[sy] = 0;
       for (let d = 1; d < K; d++) rft[sy + d] = 2;
       for (let x = 0; x < w; x++) {
-        const c0 = grid[sy * w + x];
-        let c1 = -1, ok2 = true;
-        for (let d = 1; d < K; d++) {
-          const c = grid[(sy + d) * w + x];
-          if (c !== c0) { if (c1 === -1) c1 = c; else if (c !== c1) { ok2 = false; break; } }
-        }
-        if (ok2 && c1 === -1) {
-          if (bgZeroK[c0] >= 0) for (let d = 0; d < K; d++) idx[(sy + d) * w + x] = bgZeroK[c0] + d;
-        } else if (ok2 && c1 !== -1) {
-          const f = c0 === h0 ? c1 : (c1 === h0 ? c0 : -1);
-          const fb = f >= 0 ? fgBlkByColor.get(f) : undefined;
-          if (fb) {
-            let m = 0;
-            for (let d = 0; d < K; d++) m = (m << 1) | (grid[(sy + d) * w + x] === f ? 1 : 0);
-            const off = fb.pos.get(m);
-            if (off !== undefined) for (let d = 0; d < K; d++) idx[(sy + d) * w + x] = fb.base + off + d;
-          }
+        let s = '';
+        for (let d = 0; d < K; d++) s += (d ? ',' : '') + grid[(sy + d) * w + x];
+        const p = tposK.get(s);
+        if (p !== undefined) {
+          for (let d = 0; d < K; d++) idx[(sy + d) * w + x] = p + d;
         }
       }
     }
 
-    for (const [sy, b, f] of strips4) {
+    for (const [sy] of strips4) {
       rft[sy] = 0; rft[sy + 1] = 2; rft[sy + 2] = 2; rft[sy + 3] = 2;
-      const pb = pairBase4[b * U + f];
       for (let x = 0; x < w; x++) {
-        const p0 = grid[sy * w + x], p1 = grid[(sy + 1) * w + x], p2 = grid[(sy + 2) * w + x], p3 = grid[(sy + 3) * w + x];
-        if ((p0 === b || p0 === f) && (p1 === b || p1 === f) && (p2 === b || p2 === f) && (p3 === b || p3 === f)) {
-          const s = db4Pos[(p0 === f ? 8 : 0) | (p1 === f ? 4 : 0) | (p2 === f ? 2 : 0) | (p3 === f ? 1 : 0)];
-          idx[sy * w + x] = pb + s; idx[(sy + 1) * w + x] = pb + s + 1; idx[(sy + 2) * w + x] = pb + s + 2; idx[(sy + 3) * w + x] = pb + s + 3;
-        } else if (p0 === p1 && p1 === p2 && p2 === p3 && bgZero4[p0] >= 0) {
-          idx[sy * w + x] = bgZero4[p0]; idx[(sy + 1) * w + x] = bgZero4[p0] + 1; idx[(sy + 2) * w + x] = bgZero4[p0] + 2; idx[(sy + 3) * w + x] = bgZero4[p0] + 3;
+        const p = tpos4.get(key4(grid[sy * w + x], grid[(sy + 1) * w + x], grid[(sy + 2) * w + x], grid[(sy + 3) * w + x]));
+        if (p !== undefined) {
+          idx[sy * w + x] = p; idx[(sy + 1) * w + x] = p + 1; idx[(sy + 2) * w + x] = p + 2; idx[(sy + 3) * w + x] = p + 3;
         }
       }
     }
@@ -1711,9 +1748,12 @@ function buildK7SuperstringForm(
     const secOptions: [number, number][][] = [[]];
     if (secPool.length >= 1) secOptions.push(secPool.slice(0, 1));
     if (secPool.length >= 2) secOptions.push(secPool.slice(0, 2));
+    const mcs = nf > 1 ? [1, 3] : [1];
     for (const sp of secOptions) {
-      const r = evalK7(fgs, sp, nf > 1 ? 1 : 1);
-      if (r && (!bestOut || r.score < bestOut.score)) bestOut = r;
+      for (const mc of mcs) {
+        const r = evalK7(fgs, sp, mc);
+        if (r && (!bestOut || r.score < bestOut.score)) bestOut = r;
+      }
     }
   }
   if (!bestOut) return null;
@@ -1990,17 +2030,13 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
     const zFil = deflateSync(winMeta.bestRaw, { level: 5, memLevel: 5, strategy: zc.Z_FILTERED }).length;
     const winVStrat = zFil < zDef ? zc.Z_FILTERED : zc.Z_DEFAULT_STRATEGY;
 
-    const v1 = viterbi1Row(all5, h, rowLen, winVStrat, 12, 5);
+    const v1 = viterbi1Row(all5, h, rowLen, winVStrat, 28, 5);
     const v1Len = evalFast(v1.raw, winVStrat).length;
     r1Raw = v1.raw;
     r1Hints = v1.hints;
 
-    let hasF3 = false;
-    for (let y = 0; y < h; y++) if (r1Raw[y * rowLen] === 3) { hasF3 = true; break; }
-    let pol = centeredPostPolish(all5, r1Raw, h, rowLen, winVStrat, 1, !hasF3, 4);
-    let polLen = evalFast(pol, winVStrat).length;
     if (form.canonIdx && form.rawGrey) {
-      const rev = pol.slice();
+      const rev = r1Raw.slice();
       const ci = form.canonIdx, rg = form.rawGrey;
       for (let y = 0; y < h; y++) {
         const ft = rev[y * rowLen];
@@ -2010,10 +2046,8 @@ function compressImage(rgba: Uint8Array, w: number, h: number): Uint8Array {
           for (let x = 0; x < w; x++) rev[ro + x] = ci[rg[go + x]];
         }
       }
-      const revLen = evalFast(rev, winVStrat).length;
-      if (revLen < polLen) { pol = rev; polLen = revLen; }
+      if (evalFast(rev, winVStrat).length < v1Len) r1Raw = rev;
     }
-    if (polLen <= v1Len) r1Raw = pol;
   } else {
     const fm = winMeta;
     const { form, all5, pairsBuf } = fm;
